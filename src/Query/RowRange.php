@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SuperKernel\Orm\Query;
 
+use SuperKernel\Mysql\Query\QueryBuilder;
 use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
 use SuperKernel\Orm\Exception\InvalidEntityQueryException;
 
@@ -52,5 +53,24 @@ final readonly class RowRange
                 'paginate() limits the query itself; leave out limit() and offset().',
             );
         }
+    }
+
+    /**
+     * @throws InvalidEntityQueryException When the query has a limit or an offset, which a relation's query cannot take
+     */
+    public function assertUnlimited(): void
+    {
+        if (null !== $this->limit || null !== $this->offset) {
+            throw new InvalidEntityQueryException(
+                'A relation constraint cannot limit or offset the related entities, which would count across every'
+                . ' owner.',
+            );
+        }
+    }
+
+    /** The builder accepted the limit and the offset when the entity query recorded them. */
+    public function apply(QueryBuilder $query): QueryBuilder
+    {
+        return $query->limit($this->limit)->offset($this->offset);
     }
 }

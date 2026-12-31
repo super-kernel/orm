@@ -11,11 +11,16 @@ use ReflectionException;
 use SuperKernel\Orm\Attribute\CreatedAt;
 use SuperKernel\Orm\Attribute\Table;
 use SuperKernel\Orm\Constants\ColumnType;
+use SuperKernel\Orm\Constants\RelationKind;
 use SuperKernel\Orm\Contract\ColumnTypeInterface;
 use SuperKernel\Orm\Exception\EntityMappingException;
 use SuperKernel\Orm\Mapping\EntityMetadataRegistry;
 use SuperKernel\Orm\Tests\Fixture\Entity\Account;
 use SuperKernel\Orm\Tests\Fixture\Entity\ArchivedNote;
+use SuperKernel\Orm\Tests\Fixture\Entity\Author;
+use SuperKernel\Orm\Tests\Fixture\Entity\AuthorProfile;
+use SuperKernel\Orm\Tests\Fixture\Entity\Book;
+use SuperKernel\Orm\Tests\Fixture\Entity\Chapter;
 use SuperKernel\Orm\Tests\Fixture\Entity\Member;
 use SuperKernel\Orm\Tests\Fixture\Entity\MemberLevel;
 use SuperKernel\Orm\Tests\Fixture\Entity\MemberStatus;
@@ -26,20 +31,32 @@ use SuperKernel\Orm\Tests\Fixture\Mapping\DuplicateColumn;
 use SuperKernel\Orm\Tests\Fixture\Mapping\EmptyTableName;
 use SuperKernel\Orm\Tests\Fixture\Mapping\EntityWithoutId;
 use SuperKernel\Orm\Tests\Fixture\Mapping\EntityWithTwoIds;
+use SuperKernel\Orm\Tests\Fixture\Mapping\ForeignKeyWithoutColumn;
 use SuperKernel\Orm\Tests\Fixture\Mapping\GeneratedFloatId;
 use SuperKernel\Orm\Tests\Fixture\Mapping\GeneratedIdWithDefault;
+use SuperKernel\Orm\Tests\Fixture\Mapping\HasManyAsObject;
+use SuperKernel\Orm\Tests\Fixture\Mapping\HasOneOfAnotherClass;
 use SuperKernel\Orm\Tests\Fixture\Mapping\IdWithoutColumn;
 use SuperKernel\Orm\Tests\Fixture\Mapping\InterfaceTypedDate;
+use SuperKernel\Orm\Tests\Fixture\Mapping\KeysOfTwoTypes;
 use SuperKernel\Orm\Tests\Fixture\Mapping\MissingColumnType;
 use SuperKernel\Orm\Tests\Fixture\Mapping\NotAnEntity;
+use SuperKernel\Orm\Tests\Fixture\Mapping\NotNullBelongsTo;
+use SuperKernel\Orm\Tests\Fixture\Mapping\OwnerKeyWithoutColumn;
 use SuperKernel\Orm\Tests\Fixture\Mapping\PlainNameColumn;
 use SuperKernel\Orm\Tests\Fixture\Mapping\PlainNameTable;
+use SuperKernel\Orm\Tests\Fixture\Mapping\ReadonlyRelation;
 use SuperKernel\Orm\Tests\Fixture\Mapping\ReadonlyUpdatedAt;
+use SuperKernel\Orm\Tests\Fixture\Mapping\RelationAsColumn;
+use SuperKernel\Orm\Tests\Fixture\Mapping\RelationToNonEntity;
+use SuperKernel\Orm\Tests\Fixture\Mapping\RelationWithDefault;
 use SuperKernel\Orm\Tests\Fixture\Mapping\SchemaTable;
 use SuperKernel\Orm\Tests\Fixture\Mapping\StaticColumn;
+use SuperKernel\Orm\Tests\Fixture\Mapping\StaticRelation;
 use SuperKernel\Orm\Tests\Fixture\Mapping\StringTimestamp;
 use SuperKernel\Orm\Tests\Fixture\Mapping\TimestampWithoutColumn;
 use SuperKernel\Orm\Tests\Fixture\Mapping\TwoCreatedAt;
+use SuperKernel\Orm\Tests\Fixture\Mapping\TwoRelations;
 use SuperKernel\Orm\Tests\Fixture\Mapping\UnionColumnType;
 use SuperKernel\Orm\Tests\Fixture\Mapping\UnsupportedColumnType;
 use SuperKernel\Orm\Tests\Fixture\Type\MoneyType;
@@ -225,6 +242,155 @@ final class EntityMetadataRegistryTest extends TestCase
             GeneratedIdWithDefault::class,
             GeneratedIdWithDefault::class . '::$id is a generated id, which must default to null or have no default.',
         ];
+        yield 'relation that is a column too' => [
+            RelationAsColumn::class,
+            RelationAsColumn::class . '::$author is a relation and cannot also be a column.',
+        ];
+        yield 'two relations in one property' => [
+            TwoRelations::class,
+            TwoRelations::class . '::$author declares more than one relation.',
+        ];
+        yield 'static relation' => [
+            StaticRelation::class,
+            StaticRelation::class . '::$books is static and cannot be a relation.',
+        ];
+        yield 'readonly relation' => [
+            ReadonlyRelation::class,
+            ReadonlyRelation::class . '::$books is a relation, which every load that asks for it sets, so it cannot be'
+            . ' readonly.',
+        ];
+        yield 'relation with a default' => [
+            RelationWithDefault::class,
+            RelationWithDefault::class . '::$books is a relation, which stays uninitialized until it is loaded, so it'
+            . ' declares no default.',
+        ];
+        yield 'HasMany that is no array' => [
+            HasManyAsObject::class,
+            HasManyAsObject::class . '::$books is a HasMany relation, which must be typed array.',
+        ];
+        yield 'BelongsTo that is not nullable' => [
+            NotNullBelongsTo::class,
+            NotNullBelongsTo::class . '::$author relates to one ' . Author::class . ', so it must be typed ?'
+            . Author::class . ', or nullable with a class or interface of it.',
+        ];
+        yield 'HasOne of another class' => [
+            HasOneOfAnotherClass::class,
+            HasOneOfAnotherClass::class . '::$book relates to one ' . Book::class . ', so it must be typed ?'
+            . Book::class . ', or nullable with a class or interface of it.',
+        ];
+    }
+
+    /** @return iterable<string, array{class-string, string, string}> */
+    public static function invalidRelations(): iterable
+    {
+        yield 'unknown property' => [
+            Author::class,
+            'name',
+            Author::class . ' maps no relation to a property named name.',
+        ];
+        yield 'target that is no entity' => [
+            RelationToNonEntity::class,
+            'owner',
+            RelationToNonEntity::class . '::$owner relates to ' . NotAnEntity::class . ', which is no valid entity: '
+            . NotAnEntity::class . ' is not an entity: it declares no ' . Table::class . '.',
+        ];
+        yield 'foreign key without a column' => [
+            ForeignKeyWithoutColumn::class,
+            'books',
+            ForeignKeyWithoutColumn::class . '::$books names the foreign key author, which ' . Book::class
+            . ' maps to no column.',
+        ];
+        yield 'owner key without a column' => [
+            OwnerKeyWithoutColumn::class,
+            'author',
+            OwnerKeyWithoutColumn::class . '::$author names the owner key books, which ' . Author::class
+            . ' maps to no column.',
+        ];
+        yield 'keys of two column types' => [
+            KeysOfTwoTypes::class,
+            'books',
+            KeysOfTwoTypes::class . '::$books joins ' . Book::class . '::$authorId to ' . KeysOfTwoTypes::class
+            . '::$code, which must hold the same column type, and not JSON.',
+        ];
+    }
+
+    /**
+     * A relation's keys are resolved when it is first used, so the entity's own mapping is valid.
+     *
+     * @param class-string $class
+     *
+     * @throws ReflectionException When the test container cannot be created
+     */
+    #[DataProvider('invalidRelations')]
+    public function testRejectsAnInvalidRelationWhenItIsFirstUsed(
+        string $class,
+        string $property,
+        string $message,
+    ): void
+    {
+        $registry = new EntityMetadataRegistry(new Reflector(), TestContainer::create([]));
+        $metadata = $registry->get($class);
+
+        $this->expectException(EntityMappingException::class);
+        $this->expectExceptionMessageIs($message);
+
+        $registry->relation($metadata, $property);
+    }
+
+    /** @throws Throwable When reading the mapping fails otherwise */
+    public function testResolvesTheKeysOfEachKindOfRelation(): void
+    {
+        $registry = new EntityMetadataRegistry(new Reflector(), TestContainer::create([]));
+        $author = $registry->get(Author::class);
+        $book = $registry->get(Book::class);
+        $profile = $registry->get(AuthorProfile::class);
+
+        self::assertSame([
+            'books',
+            'profile',
+        ], array_keys($author->relations));
+        self::assertNull($author->relations['books']->ownerKey);
+        self::assertSame([
+            'id',
+            'name',
+            'code',
+        ], $author->columnNames());
+
+        $belongsTo = $registry->relation($book, 'author');
+
+        self::assertSame(RelationKind::BelongsTo, $belongsTo->kind);
+        self::assertSame($author, $belongsTo->target);
+        self::assertSame([
+            $book->column('authorId'),
+        ], $belongsTo->localKey);
+        self::assertSame([
+            $author->id,
+        ], $belongsTo->remoteKey);
+        self::assertSame($belongsTo, $registry->relation($book, 'author'));
+
+        $hasMany = $registry->relation($author, 'books');
+
+        self::assertSame(RelationKind::HasMany, $hasMany->kind);
+        self::assertSame([
+            $author->id,
+        ], $hasMany->localKey);
+        self::assertSame([
+            $book->column('authorId'),
+        ], $hasMany->remoteKey);
+
+        $hasOne = $registry->relation($author, 'profile');
+
+        self::assertSame(RelationKind::HasOne, $hasOne->kind);
+        self::assertSame([
+            $author->column('code'),
+        ], $hasOne->localKey);
+        self::assertSame([
+            $profile->column('authorCode'),
+        ], $hasOne->remoteKey);
+        self::assertSame([
+            $author->column('code'),
+        ], $registry->relation($profile, 'author')->remoteKey);
+        self::assertSame('book', $registry->relation($registry->get(Chapter::class), 'book')->property->getName());
     }
 
     /** @throws Throwable When reading the mapping fails otherwise */

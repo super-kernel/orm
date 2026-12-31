@@ -59,6 +59,16 @@ abstract class EntityTestCase extends CoroutineTestCase
         return (int) ($mysql->get()->selectOne("SHOW SESSION STATUS LIKE 'Com_update'")['Value'] ?? 0);
     }
 
+    /**
+     * @return int The number of SELECT statements that the coroutine's session of the default item ran
+     *
+     * @throws Throwable When acquiring the database or running the statement fails
+     */
+    protected static function selects(MysqlFactory $mysql): int
+    {
+        return (int) ($mysql->get()->selectOne("SHOW SESSION STATUS LIKE 'Com_select'")['Value'] ?? 0);
+    }
+
     private static function createTables(Database $database): void
     {
         foreach ([
@@ -70,6 +80,12 @@ abstract class EntityTestCase extends CoroutineTestCase
             'tokens'         => 'id CHAR(36) NOT NULL DEFAULT (UUID()) PRIMARY KEY, label VARCHAR(40) NOT NULL',
             'accounts'       => 'id INT AUTO_INCREMENT PRIMARY KEY, owner VARCHAR(40) NOT NULL, balance BIGINT NULL,'
                 . ' created_at DATETIME NULL, updated_at DATETIME NULL',
+            'authors' => 'id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(40) NOT NULL, code VARCHAR(10) NULL UNIQUE',
+            'books'   => 'id INT AUTO_INCREMENT PRIMARY KEY, author_id INT NULL, title VARCHAR(40) NOT NULL,'
+                . ' published TINYINT(1) NOT NULL DEFAULT 0',
+            'chapters'        => 'id INT AUTO_INCREMENT PRIMARY KEY, book_id INT NOT NULL, title VARCHAR(40) NOT NULL',
+            'author_profiles' => 'id INT AUTO_INCREMENT PRIMARY KEY, author_code VARCHAR(10) NOT NULL,'
+                . ' bio VARCHAR(80) NOT NULL',
         ] as $table => $columns) {
             $database->execute('DROP TABLE IF EXISTS ' . $table);
             $database->execute('CREATE TABLE ' . $table . ' (' . $columns . ')');

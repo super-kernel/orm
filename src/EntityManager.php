@@ -12,6 +12,7 @@ use SuperKernel\Orm\Backend\BackendInterface;
 use SuperKernel\Orm\Exception\EntityMappingException;
 use SuperKernel\Orm\Exception\EntityNotFoundException;
 use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
+use SuperKernel\Orm\Exception\InvalidEntityQueryException;
 use SuperKernel\Orm\Identity\IdentityKey;
 use SuperKernel\Orm\Identity\IdentityMaps;
 use SuperKernel\Orm\Identity\Snapshots;
@@ -21,8 +22,12 @@ use SuperKernel\Orm\Mapping\EntityMetadataRegistry;
 use SuperKernel\Orm\Mapping\EntityValues;
 use SuperKernel\Orm\Persistence\EntityLoader;
 use SuperKernel\Orm\Persistence\EntityWriter;
+use SuperKernel\Orm\Relation\LoadedRelations;
+use SuperKernel\Orm\Relation\RelationLoader;
 use Throwable;
 
+use function array_values;
+use function is_array;
 use function is_string;
 use function sprintf;
 use function strtoupper;
@@ -41,6 +46,9 @@ use function strtoupper;
  * was read or written. A rollback of the item's transaction forgets the coroutine's entities of that item and makes
  * their next update write every column that was read.
  *
+ * Relations load eagerly, when an entity query's with() or load() asks for them: until then a relation property is
+ * uninitialized, and no property access runs a statement. A relation writes no column; its foreign key property does.
+ *
  * Dates are read in the zone of the entity's Database. A JSON column maps to an array, so an empty JSON object, or one
  * whose keys are consecutive integers from 0, reads as a list, and an integer beyond PHP's range is refused.
  */
@@ -57,6 +65,10 @@ final readonly class EntityManager
 
     private EntityWriter $writer;
 
+    private RelationLoader $relations;
+
+    private LoadedRelations $loaded;
+
     /** @internal The container creates the entity manager with its database backend. */
     public function __construct(
         private BackendInterface $backend,
@@ -68,7 +80,9 @@ final readonly class EntityManager
         $this->snapshots = new Snapshots();
         $this->maps = new IdentityMaps($this->snapshots);
         $this->loader = new EntityLoader($backend, $this->snapshots, $this->maps);
-        $this->writer = new EntityWriter($backend, $this->snapshots, $this->maps);
+        $this->loaded = new LoadedRelations($backend, $this->metadata);
+        $this->writer = new EntityWriter($backend, $this->snapshots, $this->maps, $this->loaded);
+        $this->relations = new RelationLoader($backend, $this->loader, $this->metadata);
     }
 
     /**
@@ -284,6 +298,7 @@ final readonly class EntityManager
             $metadata,
             $this->backend->table($metadata->connection, $metadata->table),
             $this->loader,
+            $this->relations,
             $this->backend->timeZone($metadata->connection),
         );
     }
@@ -305,8 +320,74 @@ final readonly class EntityManager
     }
 
     /**
+     * Load relations of entities that were already read, as an entity query's with() does for the entities that it
+     * reads, given as relation paths or as arrays that key a constraint by its path: 'posts' sets each entity's posts,
+     * 'posts.comments' their comments too, and ['posts' => fn (EntityQuery $query) => $query->where('published', true)
+     * ->orderBy('id')] loads the posts that the constraint's conditions match, in its order. Each relation of each path
+     * runs one statement for each 1000 distinct keys, and sets the relation again on every entity, including one whose
+     * relation was loaded.
+     *
+     * @param list<object>|object $entities     Entities of one class
+     * @param array|string        ...$relations Paths, or arrays of paths and of constraint Closures keyed by their path
+     *
+     * @throws EntityMappingException         When the class is not a valid entity, a path names a property that
+     *                                        declares no relation, a relation's mapping is invalid, an entity's key
+     *                                        property is not initialized, or a row cannot be hydrated
+     * @throws InvalidEntityArgumentException When the entities are not of one class, a relation is neither a path nor
+     *                                        a constraint keyed by one, a constraint returns no query of the related
+     *                                        class, or a column type refuses a key
+     * @throws InvalidEntityQueryException    When a constraint limits or offsets its query
+     * @throws Throwable                      When a constraint throws, or acquiring the database or running a
+     *                                        statement fails, which passes unchanged
+     */
+    public function load(array|object $entities, string|array ...$relations): void
+    {
+        $entities = is_array($entities) ? array_values($entities) : [
+            $entities,
+        ];
+
+        if ([] === $entities) {
+            return;
+        }
+
+        $class = $entities[0]::class;
+
+        foreach ($entities as $entity) {
+            if ($class !== $entity::class) {
+                throw new InvalidEntityArgumentException(sprintf(
+                    'load() takes entities of one class; %s and %s were given.',
+                    $class,
+                    $entity::class,
+                ));
+            }
+        }
+
+        $metadata = $this->metadata->get($class);
+        $this->relations->load($metadata, $entities, $this->relations->tree($metadata, [], array_values($relations)));
+    }
+
+    /**
+     * The entity is an instance of the class that declares the relation, so reading its property cannot fail.
+     *
+     * @return bool Whether a load set the relation, which is otherwise an uninitialized property
+     *
+     * @throws EntityMappingException When the class is not a valid entity, the property declares no relation, or the
+     *                                relation's mapping is invalid
+     *
+     * @noinspection PhpUnhandledExceptionInspection
+     * @noinspection PhpDocMissingThrowsInspection
+     */
+    public function isLoaded(object $entity, string $relation): bool
+    {
+        $metadata = $this->metadata->get($entity::class);
+
+        return $this->metadata->relation($metadata, $relation)->property->isInitialized($entity);
+    }
+
+    /**
      * Insert the entity's row, after setting its CreatedAt and UpdatedAt columns when they hold no date. When its
-     * generated id is null or not initialized, MySQL generates it with AUTO_INCREMENT and the entity receives it.
+     * generated id is null or not initialized, MySQL generates it with AUTO_INCREMENT and the entity receives it. A
+     * loaded BelongsTo that the inserted foreign key does not name becomes uninitialized.
      *
      * @throws EntityMappingException When the class is not a valid entity, a property is not initialized, a readonly
      *                                generated id is already set, or MySQL generated no AUTO_INCREMENT value for a
@@ -323,9 +404,14 @@ final readonly class EntityManager
      * every column of an entity that was neither, such as one created with new or unserialized. When another column
      * changes, the UpdatedAt column is set unless it changed too. When nothing changed, no statement runs.
      *
-     * @throws EntityMappingException When the class is not a valid entity, the entity has no id, or a property that
-     *                                must be written is not initialized
-     * @throws Throwable              When acquiring the database or running the statement fails
+     * A loaded BelongsTo writes no column: when the update changes its foreign key and the relation no longer matches,
+     * the relation becomes uninitialized; when the key stays unchanged, such a relation is refused before any
+     * statement.
+     *
+     * @throws EntityMappingException         When the class is not a valid entity, the entity has no id, or a property
+     *                                        that must be written is not initialized
+     * @throws InvalidEntityArgumentException When a loaded BelongsTo holds what its unchanged foreign key does not name
+     * @throws Throwable                      When acquiring the database or running the statement fails
      */
     public function update(object $entity): void
     {
@@ -336,9 +422,12 @@ final readonly class EntityManager
      * Update the entity when it was read or written and has an id; otherwise insert it when its generated id is null or
      * not initialized, and update every column when that id holds a value.
      *
-     * @throws EntityMappingException When the class is not a valid entity, it was neither read nor written and its id
-     *                                is not generated, or a property is not initialized
-     * @throws Throwable              When acquiring the database or running the statement fails
+     * A loaded BelongsTo is kept true to its foreign key as update() says.
+     *
+     * @throws EntityMappingException         When the class is not a valid entity, it was neither read nor written and
+     *                                        its id is not generated, or a property is not initialized
+     * @throws InvalidEntityArgumentException When a loaded BelongsTo holds what its unchanged foreign key does not name
+     * @throws Throwable                      When acquiring the database or running the statement fails
      */
     public function save(object $entity): void
     {
@@ -378,12 +467,14 @@ final readonly class EntityManager
 
     /**
      * Read the entity's row again and overwrite every column property, apart from a readonly one that holds a value,
-     * discarding its changes; it becomes the coroutine's entity of the row.
+     * discarding its changes; it becomes the coroutine's entity of the row. A loaded BelongsTo that the foreign key it
+     * read no longer names becomes uninitialized.
      *
-     * @throws EntityNotFoundException When its row no longer exists
-     * @throws EntityMappingException  When the class is not a valid entity, the entity has no id, or the row cannot be
-     *                                 hydrated
-     * @throws Throwable               When acquiring the database or running the query fails
+     * @throws EntityNotFoundException        When its row no longer exists
+     * @throws EntityMappingException         When the class is not a valid entity, the entity has no id, or the row
+     *                                        cannot be hydrated
+     * @throws InvalidEntityArgumentException When a column type refuses a foreign key
+     * @throws Throwable                      When acquiring the database or running the query fails
      */
     public function refresh(object $entity): void
     {
@@ -405,6 +496,7 @@ final readonly class EntityManager
             ));
         EntityValues::fill($metadata, $entity, $row, $timeZone);
         $this->snapshots->take($metadata, $entity, $timeZone);
+        $this->loaded->unload($entity, $this->loaded->stale($metadata, $entity));
         $map = $this->maps->of($connection);
         $key = IdentityKey::of($criterion);
 

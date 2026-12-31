@@ -6,6 +6,7 @@ namespace SuperKernel\Orm\Persistence;
 
 use SuperKernel\Orm\Backend\BackendInterface;
 use SuperKernel\Orm\Exception\EntityMappingException;
+use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
 use SuperKernel\Orm\Identity\Changes;
 use SuperKernel\Orm\Identity\IdentityKey;
 use SuperKernel\Orm\Identity\IdentityMaps;
@@ -13,13 +14,16 @@ use SuperKernel\Orm\Identity\Snapshots;
 use SuperKernel\Orm\Mapping\ColumnValues;
 use SuperKernel\Orm\Mapping\EntityMetadata;
 use SuperKernel\Orm\Mapping\EntityValues;
+use SuperKernel\Orm\Relation\LoadedRelations;
 use Throwable;
 
 use function array_key_exists;
 use function sprintf;
 
 /**
- * Writes an entity's row at once, keeps its snapshot, and makes it the coroutine's entity of that row.
+ * Writes an entity's row at once, keeps its snapshot, and makes it the coroutine's entity of that row. A relation
+ * writes no column: a write that changes a foreign key leaves a loaded BelongsTo that the key no longer names
+ * uninitialized, and a write that leaves the key unchanged refuses such a relation.
  *
  * @internal
  */
@@ -29,6 +33,7 @@ final readonly class EntityWriter
         private BackendInterface $backend,
         private Snapshots        $snapshots,
         private IdentityMaps     $maps,
+        private LoadedRelations  $relations,
     )
     {
     }
@@ -38,10 +43,11 @@ final readonly class EntityWriter
      * generated id is null or not initialized, MySQL generates it with AUTO_INCREMENT and the entity receives it. The
      * entity is an instance of the class that the metadata describes, so reading its properties cannot fail.
      *
-     * @throws EntityMappingException When a property is not initialized, a readonly generated id is already set, or
-     *                                MySQL generated no AUTO_INCREMENT value for a generated id, after the row is
-     *                                inserted
-     * @throws Throwable              When acquiring the database or running the statement fails
+     * @throws EntityMappingException         When a property is not initialized, a readonly generated id is already
+     *                                        set, or MySQL generated no AUTO_INCREMENT value for a generated id, after
+     *                                        the row is inserted
+     * @throws InvalidEntityArgumentException When a column type refuses a foreign key
+     * @throws Throwable                      When acquiring the database or running the statement fails
      *
      * @noinspection PhpUnhandledExceptionInspection
      */
@@ -93,6 +99,7 @@ final readonly class EntityWriter
         }
 
         $values = EntityValues::extract($metadata, $entity, !$generate, $timeZone);
+        $stale = $this->relations->stale($metadata, $entity);
         $table = $this->backend->table($connection, $metadata->table);
 
         if ($generate) {
@@ -129,6 +136,7 @@ final readonly class EntityWriter
         }
 
         $this->backend->afterRollBack($connection, $map->onRollBack);
+        $this->relations->unload($entity, $stale);
     }
 
     /**
@@ -136,9 +144,11 @@ final readonly class EntityWriter
      * column of an entity without a snapshot. When another column changes, the UpdatedAt column is set unless it
      * changed too. Nothing changed, no statement runs.
      *
-     * @throws EntityMappingException When the entity has no id, or a property that must be written is not
-     *                                initialized
-     * @throws Throwable              When acquiring the database or running the statement fails
+     * @throws EntityMappingException         When the entity has no id, or a property that must be written is not
+     *                                        initialized
+     * @throws InvalidEntityArgumentException When a loaded BelongsTo holds what its unchanged foreign key does not
+     *                                        name, or a column type refuses a foreign key
+     * @throws Throwable                      When acquiring the database or running the statement fails
      *
      * @noinspection PhpUnhandledExceptionInspection
      */
@@ -155,6 +165,22 @@ final readonly class EntityWriter
         $values = null === $snapshot
             ? EntityValues::extract($metadata, $entity, false, $timeZone)
             : Changes::of($metadata, $entity, $snapshot, $timeZone);
+        $stale = $this->relations->stale($metadata, $entity);
+
+        foreach ($stale as $relation) {
+            foreach ($relation->localKey as $column) {
+                if (!array_key_exists($column->column, $values)) {
+                    throw new InvalidEntityArgumentException(sprintf(
+                        '%s::$%s holds a related entity, or null, that %s::$%s does not name; a relation writes no'
+                        . ' column, so set the foreign key to change it.',
+                        $class,
+                        $relation->property->getName(),
+                        $class,
+                        $column->property->getName(),
+                    ));
+                }
+            }
+        }
 
         if ([] === $values) {
             return;
@@ -187,6 +213,7 @@ final readonly class EntityWriter
         }
 
         $this->backend->afterRollBack($connection, $map->onRollBack);
+        $this->relations->unload($entity, $stale);
     }
 
     /**
