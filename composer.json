@@ -1,0 +1,42 @@
+{
+    "name": "super-kernel/orm",
+    "description": "Entities mapped to database tables for SuperKernel, on MySQL.",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.4.27 <8.5",
+        "ext-reflection": "*",
+        "super-kernel/attribute": "self.version",
+        "super-kernel/contract": "self.version",
+        "super-kernel/mysql": "self.version",
+        "super-kernel/reflector": "self.version"
+    },
+    "require-dev": {
+        "ext-swoole": ">=6.2.3 <6.3",
+        "friendsofphp/php-cs-fixer": "^3.95.27",
+        "phpunit/phpunit": "^13.4.5",
+        "super-kernel/config": "self.version",
+        "super-kernel/pool": "self.version",
+        "super-kernel/testing": "self.version"
+    },
+    "autoload": {
+        "psr-4": {
+            "SuperKernel\\Orm\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "SuperKernel\\Orm\\Tests\\": "tests/"
+        },
+        "exclude-from-classmap": [
+            "tests/Fixture/"
+        ]
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true,
+    "scripts": {
+        "format": "@php vendor/bin/php-cs-fixer fix --show-progress=bar --no-ansi",
+        "format:check": "@php vendor/bin/php-cs-fixer check --show-progress=bar --no-ansi --diff",
+        "test": "@php vendor/bin/phpunit"
+    }
+}
