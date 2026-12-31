@@ -19,14 +19,14 @@ composer require super-kernel/orm
 - `EntityManager`：查找、计数、保存、删除、刷新和分离由 `Table`、`Column` 和 `Id` 注解映射的对象，并把任意 SQL 的结果行转换为这类对象。
 - 按属性名筛选、排序、加锁和分页的实体查询与仓储，条件值按列校验，使 MySQL 在比较之前从不转换值。
 - 每个协程中每一行只对应一个对象，更新只写入发生变化的列。
-- 作为列的类型化属性：`int`、`float`、`string`、`bool`、对应 JSON 的 `array`、按条目时区处理的 `DateTimeImmutable`、回退枚举，以及通过你自己的列类型类支持的任何其他类型。
-- `CreatedAt` 和 `UpdatedAt` 时间戳，以及由 MySQL 通过 AUTO_INCREMENT 生成或由应用指定的主键。
+- 作为列的类型化属性：`int`、`float`、`string`、`bool`、对应 JSON 的 `array`、按条目时区处理的 `DateTimeImmutable`、回退枚举，以及通过你自己的列类型类支持的任何其他类型；`CreatedAt` 和 `UpdatedAt` 时间戳；以及由 MySQL 通过 AUTO_INCREMENT 生成或由应用指定的主键。
+- `BelongsTo`、`HasOne` 和 `HasMany` 关联，由 `with()` 或 `load()` 预先加载，每个关联一条语句，包括嵌套路径和约束，因此任何属性访问都不会执行语句。
 - 任意配置条目的实体，用 `Table(connection:)` 选择条目，使用协程中该条目的数据库，因此处于它的事务中；映射错误在首次使用类时以同一种异常抛出。
 
 它不提供：
 
 - MySQL 以外的数据库，或数据库结构迁移（由 [`super-kernel/mysql-migration`](https://github.com/super-kernel/mysql-migration) 提供）；
-- 实体之间的关联、延迟加载、复合主键或继承；
+- 延迟加载、多对多关联、随所属实体一起保存关联实体、复合主键或实体之间的继承；
 - 通过实体查询更新或删除多行，或推迟写入的工作单元：每次写入都立即执行；
 - Active Record 基类或静态代理。
 
@@ -139,13 +139,16 @@ php bin/notes.php
 
 | 名称 | 类别 | 用途 |
 | --- | --- | --- |
-| `SuperKernel\Orm\EntityManager` | 类 | 为实体提供 `find()`、`findOrFail()`、`findOneBy()`、`findBy()`、`count()`、`query()`、`from()`、`repository()`、`save()`、`insert()`、`update()`、`delete()`、`refresh()`、`detach()` 和 `clear()`。 |
-| `SuperKernel\Orm\EntityQuery` | 类 | 由 `from()` 开始的单个实体类的不可变查询：按属性名的 `where()` 及其变体、`orderBy()`、`limit()`、`offset()`、加锁、`get()`、`first()`、`firstOrFail()`、`count()`、`exists()` 和 `paginate()`。 |
+| `SuperKernel\Orm\EntityManager` | 类 | 为实体提供 `find()`、`findOrFail()`、`findOneBy()`、`findBy()`、`count()`、`query()`、`from()`、`repository()`、`save()`、`insert()`、`update()`、`delete()`、`refresh()`、`detach()` 和 `clear()`，并为其关联提供 `load()` 和 `isLoaded()`。 |
+| `SuperKernel\Orm\EntityQuery` | 类 | 由 `from()` 开始的单个实体类的不可变查询：按属性名的 `where()` 及其变体、`orderBy()`、`limit()`、`offset()`、加锁、用于关联的 `with()`、`get()`、`first()`、`firstOrFail()`、`count()`、`exists()` 和 `paginate()`。 |
 | `SuperKernel\Orm\Repository` | 类 | 由 `repository()` 得到的单个实体类的读取操作：`find()`、`findOrFail()`、`findOneBy()`、`findBy()`、`count()` 和 `query()`。 |
 | `SuperKernel\Orm\Page` | 类 | `paginate()` 返回的一页：`items`、`total`、`perPage`、`page` 和 `lastPage()`。 |
 | `SuperKernel\Orm\Attribute\Table` | 注解 | 把实体类映射到数据表或 `schema.table`，并可用 `connection:` 映射到命名条目。 |
 | `SuperKernel\Orm\Attribute\Column` | 注解 | 把属性映射到列；未给出名称时，列名与属性名相同；用 `type:` 指定转换其值的列类型类。 |
 | `SuperKernel\Orm\Attribute\Id` | 注解 | 标记主键列；`generated: false` 声明一个不由 MySQL 生成的主键。 |
+| `SuperKernel\Orm\Attribute\BelongsTo` | 注解 | 把实体关联到其外键属性所指的那一个实体，例如书关联到它的作者；`ownerKey:` 指定关联实体中主键以外的属性。 |
+| `SuperKernel\Orm\Attribute\HasOne` | 注解 | 把实体关联到外键属性指向它的那一个实体，例如作者关联到其简介；`ownerKey:` 指定本实体中主键以外的属性。 |
+| `SuperKernel\Orm\Attribute\HasMany` | 注解 | 把实体关联到外键属性指向它的实体列表，例如作者关联到其书籍；`ownerKey:` 与 `HasOne` 相同。 |
 | `SuperKernel\Orm\Attribute\CreatedAt` | 注解 | 标记日期列，`insert()` 在它没有日期时设置它。 |
 | `SuperKernel\Orm\Attribute\UpdatedAt` | 注解 | 标记日期列，`insert()` 在它没有日期时设置它，每次写入其他列的更新也会设置它。 |
 | `SuperKernel\Orm\Contract\ColumnTypeInterface` | 接口 | 用 `toProperty()`、`toDatabase()` 和 `toCriterion()` 转换列的值，每个方法都会得到带有 `property`、`column` 和 `timeZone` 的 `SuperKernel\Orm\ColumnContext`。 |
@@ -160,15 +163,17 @@ php bin/notes.php
 - 在一个协程中，每个条目为每一行只保留一个对象：对已读取或写入过的行调用 `find()` 不执行任何语句，每次读取都按原样返回该对象，保留未保存的修改，并忽略此后 SQL 所做的修改；`refresh()` 会重新读取该行，行已不存在时抛出 `EntityNotFoundException`，消息为 `The Src\Entity\Note to refresh no longer has its row.`。`detach()` 忘记一个实体，`clear()` 忘记协程中的所有实体，`clear('archive')` 忘记某个条目的实体，长时间运行的协程可以借此释放内存。其他每个协程（包括子协程）都有自己的对象。回滚（包括回滚到保存点）会忘记该条目的实体，它们的下一次更新会重新写入读取过的每一列。
 - `update()` 和 `save()` 只写入自实体上次读取或写入以来发生变化的列，没有变化时不执行任何语句，因此期间被 SQL 修改的列会保留其值，除非实体也修改了它。既未读取也未写入过的实体会更新每一列。`query()` 读出时缺少部分列的实体只更新发生变化的列，并且永远不会成为其所在行的对象。
 - `save()` 会更新已读取或写入过且有主键的实体；否则插入生成型主键为 null 或未初始化的实体，随后该实体获得其 AUTO_INCREMENT 值，其他实体则会被更新。主键不由 MySQL 生成（以 `#[Id(generated: false)]` 声明）的新实体需要 `insert()`。`CreatedAt` 和 `UpdatedAt` 取条目时区中的当前秒：`insert()` 设置其中没有日期的那些，写入某一列的更新会设置 `UpdatedAt`，除非实体修改了它。
+- 关联属性对于 `BelongsTo` 和 `HasOne` 声明为 `?Book`，对于 `HasMany` 声明为 `array`，不带默认值，也不是只读的，在加载之前保持未初始化，因此读取它会抛出 PHP 的 `Error`（must not be accessed before initialization）；`isLoaded($entity, 'author')` 可以判断。`$entities->from(Author::class)->with('books', 'books.chapters', ['profile' => fn (EntityQuery $query) => $query->where('public', true)])->get()` 和 `$entities->load($authors, 'books')` 为每条路径的每个关联、每 1000 个不同的键执行一条语句，并在每个实体上设置该关联，已加载过的也会重新设置；关联实体经由协程的标识映射得到。约束可以添加条件（这些条件在关联的键之下组成一组）、排序、锁以及它自己的关联，但不能有 limit 或 offset（`InvalidEntityQueryException`）；指向的属性不是关联的路径会立即抛出 `EntityMappingException`，关联的键必须是同一列类型的列属性，在关联首次使用时检查。
+- 关联不写入任何列，保存实体也从不保存其关联实体：请设置外键属性。修改了键的写入会使不再与键相符的已加载 `BelongsTo` 变为未初始化，`refresh()` 也是如此；键未改变的写入会在执行任何语句之前以 `InvalidEntityArgumentException` 拒绝这样的关联：`Src\Entity\Book::$author holds a related entity, or null, that Src\Entity\Book::$authorId does not name; a relation writes no column, so set the foreign key to change it.`
 - `findBy()` 或实体查询的条件值必须与它的列相符，例如整数列要用 int，否则抛出 `InvalidEntityArgumentException`；JSON 列不能作为条件，实体查询只能通过 `whereNull()` 与 null 比较。`findOrFail()` 会抛出 `EntityNotFoundException`，消息为 `No Src\Entity\Note has the id 5.`；`firstOrFail()` 的消息为 `No Src\Entity\Note matches the query.`。JSON 列映射为数组，因此空的 JSON 对象会读成列表。
 - `Column(type:)` 指定的列类型通过容器创建，因此可以接收服务；null 永远不会传给它，它抛出的异常原样传出。无效的映射会在首次使用该类时抛出 `SuperKernel\Orm\Exception\EntityMappingException`，数据表不是 `name` 或 `schema.name`、列名含有字母、数字、`_`、`$` 和非 ASCII 字符以外的字符时也是如此；因此 `#[Table('a.b')]` 指的是模式 `a` 中的数据表 `b`。
-- 失败的语句会原样抛出 [`super-kernel/mysql`](https://github.com/super-kernel/mysql) 的异常：带有 `sqlState` 和 `driverCode` 的 `SuperKernel\Mysql\Exception\MysqlQueryException`，因此针对死锁的重试捕获的类型与使用 SQL 时相同。本包抛出的其他每个异常都实现 `OrmExceptionInterface`，实体查询拒绝参数或无法写出时也是如此，它会在执行任何语句之前报告；列类型或条件回调抛出的异常原样传出。
+- 失败的语句会原样抛出 [`super-kernel/mysql`](https://github.com/super-kernel/mysql) 的异常：带有 `sqlState` 和 `driverCode` 的 `SuperKernel\Mysql\Exception\MysqlQueryException`，因此针对死锁的重试捕获的类型与使用 SQL 时相同。本包抛出的其他每个异常都实现 `OrmExceptionInterface`，实体查询拒绝参数或无法写出时也是如此，它会在执行任何语句之前报告；列类型、条件回调或关联约束抛出的异常原样传出。
 - 实体操作使用协程中其条目的数据库，因此与它共享事务，并且只能在协程中运行。与其他每个实体操作一样，数据库自身的拒绝原样传出：在协程之外是 [`super-kernel/mysql`](https://github.com/super-kernel/mysql) 拒绝借出数据库时使用的 `SuperKernel\Pool\Exception\PoolException`，在另一个协程中或在其协程结束后使用数据库时是它的 `LogicException`。实体查询在 `from()` 构建它时取得数据库，因此请在执行它的协程中构建它。
 - 映射在类首次使用时从类中读取，因此实体类无需构建。`EntityManager` 通过构建元数据被发现：安装本包后请再次运行 `skernel build`，或使用会先进行构建的 `skernel run` 启动。
 
 ## 文档
 
-开发者文档介绍了实体映射、实体查询与仓储、标识映射与变更跟踪、列类型与时间戳、条件与转换、事务、错误消息以及不要这样做的事项：[SuperKernel ORM](https://github.com/super-kernel/.github/blob/main/docs/zh-CN/components/orm.md)。
+开发者文档介绍了实体映射、实体查询与仓储、关联与预先加载、标识映射与变更跟踪、列类型与时间戳、条件与转换、事务、错误消息以及不要这样做的事项：[SuperKernel ORM](https://github.com/super-kernel/.github/blob/main/docs/zh-CN/components/orm.md)。
 
 ## 许可证
 

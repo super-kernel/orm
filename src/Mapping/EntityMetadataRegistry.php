@@ -15,21 +15,29 @@ use ReflectionException;
 use ReflectionNamedType;
 use ReflectionProperty;
 use SuperKernel\Contract\ReflectorInterface;
+use SuperKernel\Orm\Attribute\BelongsTo;
 use SuperKernel\Orm\Attribute\Column;
 use SuperKernel\Orm\Attribute\CreatedAt;
+use SuperKernel\Orm\Attribute\HasMany;
+use SuperKernel\Orm\Attribute\HasOne;
 use SuperKernel\Orm\Attribute\Id;
 use SuperKernel\Orm\Attribute\Table;
 use SuperKernel\Orm\Attribute\UpdatedAt;
 use SuperKernel\Orm\Constants\ColumnType;
+use SuperKernel\Orm\Constants\RelationKind;
 use SuperKernel\Orm\Contract\ColumnTypeInterface;
 use SuperKernel\Orm\Exception\EntityMappingException;
 
+use function count;
+use function get_debug_type;
+use function is_a;
 use function is_subclass_of;
 use function preg_match;
 use function sprintf;
 
 /**
- * Reads the mapping of an entity class from its attributes once, when the class is first used.
+ * Reads the mapping of an entity class from its attributes once, when the class is first used, and resolves each of
+ * its relations against the related entity once, when the relation is first used.
  *
  * @internal
  */
@@ -43,6 +51,9 @@ final class EntityMetadataRegistry
 
     /** @var array<class-string, EntityMetadata> */
     private array $metadata = [];
+
+    /** @var array<class-string, array<string, RelationMetadata>> */
+    private array $relations = [];
 
     /** @param ContainerInterface $container Creates the classes that columns name as their type */
     public function __construct(
@@ -84,6 +95,97 @@ final class EntityMetadataRegistry
     }
 
     /**
+     * Resolve a relation of the entity: its related entity, and the columns that join them, which must hold the same
+     * column type, and not JSON, so that their values compare without conversion.
+     *
+     * @throws EntityMappingException When the entity declares no relation in the property, the related class is no
+     *                                valid entity, or a key names no column or the keys do not hold one column type
+     */
+    public function relation(EntityMetadata $metadata, string $property): RelationMetadata
+    {
+        $class = $metadata->class->getName();
+
+        if (isset($this->relations[$class][$property])) {
+            return $this->relations[$class][$property];
+        }
+
+        $declaration = $metadata->relations[$property] ?? throw new EntityMappingException(sprintf(
+            '%s maps no relation to a property named %s.',
+            $class,
+            $property,
+        ));
+        $location = $class . '::$' . $property;
+
+        try {
+            $target = $this->get($declaration->target);
+        } catch (EntityMappingException $exception) {
+            throw new EntityMappingException(sprintf(
+                '%s relates to %s, which is no valid entity: %s',
+                $location,
+                $declaration->target,
+                $exception->getMessage(),
+            ), 0, $exception);
+        }
+
+        // The foreign key lies on the declaring entity of a BelongsTo, and on the related entity otherwise.
+        [$owner, $child] = RelationKind::BelongsTo === $declaration->kind ? [
+            $target,
+            $metadata,
+        ] : [
+            $metadata,
+            $target,
+        ];
+        $foreignKey = $child->columns[$declaration->foreignKey] ?? throw new EntityMappingException(sprintf(
+            '%s names the foreign key %s, which %s maps to no column.',
+            $location,
+            $declaration->foreignKey,
+            $child->class->getName(),
+        ));
+        $ownerKey = null === $declaration->ownerKey
+            ? $owner->id
+            : $owner->columns[$declaration->ownerKey] ?? throw new EntityMappingException(sprintf(
+                '%s names the owner key %s, which %s maps to no column.',
+                $location,
+                $declaration->ownerKey,
+                $owner->class->getName(),
+            ));
+
+        if (
+            ColumnType::Json === $foreignKey->type
+            || $foreignKey->type !== $ownerKey->type
+            || $foreignKey->enum !== $ownerKey->enum
+            || get_debug_type($foreignKey->converter) !== get_debug_type($ownerKey->converter)
+        ) {
+            throw new EntityMappingException(sprintf(
+                '%s joins %s to %s, which must hold the same column type, and not JSON.',
+                $location,
+                $child->class->getName() . '::$' . $foreignKey->property->getName(),
+                $owner->class->getName() . '::$' . $ownerKey->property->getName(),
+            ));
+        }
+
+        [$local, $remote] = RelationKind::BelongsTo === $declaration->kind ? [
+            $foreignKey,
+            $ownerKey,
+        ] : [
+            $ownerKey,
+            $foreignKey,
+        ];
+
+        return $this->relations[$class][$property] = new RelationMetadata(
+            $declaration->kind,
+            $declaration->property,
+            $target,
+            [
+                $local,
+            ],
+            [
+                $remote,
+            ],
+        );
+    }
+
+    /**
      * @param class-string $class
      *
      * @throws EntityMappingException When the class is not an entity or its mapping is invalid
@@ -115,6 +217,7 @@ final class EntityMetadataRegistry
         }
 
         $columns = [];
+        $relations = [];
         $names = [];
         $id = null;
         $generated = false;
@@ -134,6 +237,24 @@ final class EntityMetadataRegistry
                 ...$property->getAttributes(CreatedAt::class),
                 ...$property->getAttributes(UpdatedAt::class),
             ];
+            $relationAttributes = [
+                ...$property->getAttributes(BelongsTo::class),
+                ...$property->getAttributes(HasOne::class),
+                ...$property->getAttributes(HasMany::class),
+            ];
+
+            if ([] !== $relationAttributes) {
+                if ([] !== $columnAttributes || [] !== $idAttributes || [] !== $timestampAttributes) {
+                    throw new EntityMappingException(sprintf(
+                        '%s is a relation and cannot also be a column.',
+                        $location,
+                    ));
+                }
+
+                $relations[$property->getName()] = $this->declaration($property, $relationAttributes, $location);
+
+                continue;
+            }
 
             if ([] === $columnAttributes) {
                 if ([] !== $idAttributes) {
@@ -219,6 +340,77 @@ final class EntityMetadataRegistry
             $columns,
             $timestamps[CreatedAt::class],
             $timestamps[UpdatedAt::class],
+            $relations,
+        );
+    }
+
+    /**
+     * Read the relation that a property declares. A relation stays uninitialized until a load sets it, so its property
+     * declares no default and is not readonly; it holds a list of the related entities, or one of them or null.
+     *
+     * @param non-empty-list<ReflectionAttribute<BelongsTo|HasOne|HasMany>> $attributes
+     *
+     * @throws EntityMappingException When the property cannot hold the relation
+     */
+    private function declaration(ReflectionProperty $property, array $attributes, string $location): RelationDeclaration
+    {
+        if (1 < count($attributes)) {
+            throw new EntityMappingException(sprintf('%s declares more than one relation.', $location));
+        }
+
+        if ($property->isStatic()) {
+            throw new EntityMappingException(sprintf('%s is static and cannot be a relation.', $location));
+        }
+
+        if ($property->isReadOnly()) {
+            throw new EntityMappingException(sprintf(
+                '%s is a relation, which every load that asks for it sets, so it cannot be readonly.',
+                $location,
+            ));
+        }
+
+        $attribute = $attributes[0]->newInstance();
+        $kind = match (true) {
+            $attribute instanceof BelongsTo => RelationKind::BelongsTo,
+            $attribute instanceof HasOne    => RelationKind::HasOne,
+            default                         => RelationKind::HasMany,
+        };
+        $type = $property->getType();
+
+        if (RelationKind::HasMany === $kind) {
+            if (!$type instanceof ReflectionNamedType || 'array' !== $type->getName() || $type->allowsNull()) {
+                throw new EntityMappingException(sprintf(
+                    '%s is a HasMany relation, which must be typed array.',
+                    $location,
+                ));
+            }
+        } elseif (
+            !$type instanceof ReflectionNamedType
+            || $type->isBuiltin()
+            || !$type->allowsNull()
+            || !is_a($attribute->target, $type->getName(), true)
+        ) {
+            throw new EntityMappingException(sprintf(
+                '%s relates to one %s, so it must be typed ?%s, or nullable with a class or interface of it.',
+                $location,
+                $attribute->target,
+                $attribute->target,
+            ));
+        }
+
+        if ($property->hasDefaultValue()) {
+            throw new EntityMappingException(sprintf(
+                '%s is a relation, which stays uninitialized until it is loaded, so it declares no default.',
+                $location,
+            ));
+        }
+
+        return new RelationDeclaration(
+            $kind,
+            $property,
+            $attribute->target,
+            $attribute->foreignKey,
+            $attribute->ownerKey,
         );
     }
 

@@ -10,19 +10,20 @@ use SuperKernel\Orm\Exception\EntityMappingException;
 use function sprintf;
 
 /**
- * Maps one entity class to its table, its configuration item, and its columns.
+ * Maps one entity class to its table, its configuration item, its columns, and the relations that it declares.
  *
  * @internal
  */
 final readonly class EntityMetadata
 {
     /**
-     * @param ReflectionClass<object>       $class
-     * @param string|null                   $connection The configuration item; null selects the default
-     * @param bool                          $generated  Whether MySQL generates the id of an inserted row
-     * @param array<string, ColumnMetadata> $columns    Every column, the id included, keyed by property name
-     * @param ColumnMetadata|null           $createdAt  The column that #[CreatedAt] marks
-     * @param ColumnMetadata|null           $updatedAt  The column that #[UpdatedAt] marks
+     * @param ReflectionClass<object>            $class
+     * @param string|null                        $connection The configuration item; null selects the default
+     * @param bool                               $generated  Whether MySQL generates the id of an inserted row
+     * @param array<string, ColumnMetadata>      $columns    Every column, the id included, keyed by property name
+     * @param ColumnMetadata|null                $createdAt  The column that #[CreatedAt] marks
+     * @param ColumnMetadata|null                $updatedAt  The column that #[UpdatedAt] marks
+     * @param array<string, RelationDeclaration> $relations  Every relation, keyed by property name
      */
     public function __construct(
         public ReflectionClass $class,
@@ -33,6 +34,7 @@ final readonly class EntityMetadata
         public array           $columns,
         public ?ColumnMetadata $createdAt = null,
         public ?ColumnMetadata $updatedAt = null,
+        public array           $relations = [],
     )
     {
     }
