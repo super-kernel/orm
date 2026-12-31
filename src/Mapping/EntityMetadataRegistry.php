@@ -8,18 +8,24 @@ use BackedEnum;
 use DateTimeImmutable;
 use DateTimeInterface;
 use InvalidArgumentException;
+use Psr\Container\ContainerExceptionInterface;
+use Psr\Container\ContainerInterface;
 use ReflectionAttribute;
 use ReflectionException;
 use ReflectionNamedType;
 use ReflectionProperty;
 use SuperKernel\Contract\ReflectorInterface;
 use SuperKernel\Orm\Attribute\Column;
+use SuperKernel\Orm\Attribute\CreatedAt;
 use SuperKernel\Orm\Attribute\Id;
 use SuperKernel\Orm\Attribute\Table;
+use SuperKernel\Orm\Attribute\UpdatedAt;
 use SuperKernel\Orm\Constants\ColumnType;
+use SuperKernel\Orm\Contract\ColumnTypeInterface;
 use SuperKernel\Orm\Exception\EntityMappingException;
 
 use function is_subclass_of;
+use function preg_match;
 use function sprintf;
 
 /**
@@ -29,10 +35,20 @@ use function sprintf;
  */
 final class EntityMetadataRegistry
 {
+    /**
+     * The characters of a name that MySQL takes without quotes, which the query builder accepts; a table may name its
+     * schema before a dot.
+     */
+    private const string NAME = '[A-Za-z0-9_$\x{80}-\x{10FFFF}]+';
+
     /** @var array<class-string, EntityMetadata> */
     private array $metadata = [];
 
-    public function __construct(private readonly ReflectorInterface $reflector)
+    /** @param ContainerInterface $container Creates the classes that columns name as their type */
+    public function __construct(
+        private readonly ReflectorInterface $reflector,
+        private readonly ContainerInterface $container,
+    )
     {
     }
 
@@ -88,10 +104,24 @@ final class EntityMetadataRegistry
         }
 
         $table = $tables[0]->newInstance();
+
+        if (1 !== preg_match('/^(?:' . self::NAME . '\.)?' . self::NAME . '\z/u', $table->name)) {
+            throw new EntityMappingException(sprintf(
+                '%s maps the table "%s", which is no plain name: use letters, digits, _, and $, with the schema'
+                . ' before a dot if needed.',
+                $class,
+                $table->name,
+            ));
+        }
+
         $columns = [];
         $names = [];
         $id = null;
         $generated = false;
+        $timestamps = [
+            CreatedAt::class => null,
+            UpdatedAt::class => null,
+        ];
 
         foreach ($reflection->getProperties() as $property) {
             /** @var list<ReflectionAttribute<Column>> $columnAttributes */
@@ -100,15 +130,48 @@ final class EntityMetadataRegistry
             $idAttributes = $property->getAttributes(Id::class);
             $location = $class . '::$' . $property->getName();
 
+            $timestampAttributes = [
+                ...$property->getAttributes(CreatedAt::class),
+                ...$property->getAttributes(UpdatedAt::class),
+            ];
+
             if ([] === $columnAttributes) {
                 if ([] !== $idAttributes) {
                     throw new EntityMappingException(sprintf('%s marks an id without a column.', $location));
+                }
+
+                if ([] !== $timestampAttributes) {
+                    throw new EntityMappingException(sprintf('%s marks a timestamp without a column.', $location));
                 }
 
                 continue;
             }
 
             $column = $this->column($property, $columnAttributes[0]->newInstance(), $location);
+
+            foreach ($timestampAttributes as $timestampAttribute) {
+                $kind = $timestampAttribute->getName();
+
+                if (null !== $timestamps[$kind]) {
+                    throw new EntityMappingException(sprintf('%s marks more than one %s.', $class, $kind));
+                }
+
+                if (ColumnType::DateTime !== $column->type || null !== $column->converter || [] !== $idAttributes) {
+                    throw new EntityMappingException(sprintf(
+                        '%s is a timestamp, which must be a DateTimeImmutable or DateTimeInterface column and no id.',
+                        $location,
+                    ));
+                }
+
+                if (UpdatedAt::class === $kind && $property->isReadOnly()) {
+                    throw new EntityMappingException(sprintf(
+                        '%s is an UpdatedAt, which every update sets, so it cannot be readonly.',
+                        $location,
+                    ));
+                }
+
+                $timestamps[$kind] = $column;
+            }
 
             if (isset($names[$column->column])) {
                 throw new EntityMappingException(sprintf('%s maps the column %s twice.', $class, $column->column));
@@ -147,7 +210,16 @@ final class EntityMetadataRegistry
             throw new EntityMappingException(sprintf('%s marks no column as its id.', $class));
         }
 
-        return new EntityMetadata($reflection, $table->name, $table->connection, $id, $generated, $columns);
+        return new EntityMetadata(
+            $reflection,
+            $table->name,
+            $table->connection,
+            $id,
+            $generated,
+            $columns,
+            $timestamps[CreatedAt::class],
+            $timestamps[UpdatedAt::class],
+        );
     }
 
     /**
@@ -164,41 +236,81 @@ final class EntityMetadataRegistry
             throw new EntityMappingException(sprintf('%s is static and cannot be a column.', $location));
         }
 
+        $name = $attribute->name ?? $property->getName();
+
+        if (1 !== preg_match('/^' . self::NAME . '\z/u', $name)) {
+            throw new EntityMappingException(sprintf(
+                '%s maps the column "%s", which is no plain name: use letters, digits, _, and $.',
+                $location,
+                $name,
+            ));
+        }
+
         $type = $property->getType();
+
+        if (null !== $attribute->type) {
+            try {
+                $converter = $this->container->get($attribute->type);
+            } catch (ContainerExceptionInterface $exception) {
+                throw new EntityMappingException(sprintf(
+                    '%s names the column type %s, which the container cannot create: %s',
+                    $location,
+                    $attribute->type,
+                    $exception->getMessage(),
+                ), 0, $exception);
+            }
+
+            if (!$converter instanceof ColumnTypeInterface) {
+                throw new EntityMappingException(sprintf(
+                    '%s names the column type %s, which does not implement %s.',
+                    $location,
+                    $attribute->type,
+                    ColumnTypeInterface::class,
+                ));
+            }
+
+            return new ColumnMetadata(
+                $property,
+                $name,
+                ColumnType::Custom,
+                $type?->allowsNull() ?? true,
+                converter: $converter,
+            );
+        }
 
         if (!$type instanceof ReflectionNamedType) {
             throw new EntityMappingException(sprintf('%s needs one declared type to be a column.', $location));
         }
 
-        $name = $type->getName();
-        $columnType = match ($name) {
+        $typeName = $type->getName();
+        $columnType = match ($typeName) {
             'int'                                              => ColumnType::Integer,
             'float'                                            => ColumnType::Float,
             'string'                                           => ColumnType::String,
             'bool'                                             => ColumnType::Boolean,
             'array'                                            => ColumnType::Json,
             DateTimeImmutable::class, DateTimeInterface::class => ColumnType::DateTime,
-            default                                            => is_subclass_of($name, BackedEnum::class)
+            default                                            => is_subclass_of($typeName, BackedEnum::class)
                 ? ColumnType::Enum
                 : throw new EntityMappingException(sprintf(
                     '%s has the type %s, which a column cannot hold; use int, float, string, bool, array,'
                     . ' DateTimeImmutable, or a backed enum.',
                     $location,
-                    $name,
+                    $typeName,
                 )),
         };
         $enum = null;
         $integerEnum = false;
 
         if (ColumnType::Enum === $columnType) {
-            /** @var class-string<BackedEnum> $name */
-            $enum = $name;
-            $integerEnum = 'int' === $this->reflector->reflectEnum($name)->getBackingType()?->getName();
+            /** @var class-string<BackedEnum> $typeName */
+            $enum = $typeName;
+            $integerEnum = 'int' === $this->reflector->reflectEnum($typeName)->getBackingType()?->getName();
         }
 
         return new ColumnMetadata(
             $property,
-            $attribute->name ?? $property->getName(),
+            $name,
             $columnType,
             $type->allowsNull(),
             $enum,

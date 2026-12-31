@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SuperKernel\Orm\Tests\Unit;
 
 use PHPUnit\Framework\TestCase;
+use ReflectionException;
 use SuperKernel\Mysql\Config\MysqlOptionLoader;
 use SuperKernel\Mysql\Factory\MysqlFactory;
 use SuperKernel\Mysql\Pool\MysqlPool;
@@ -18,6 +19,7 @@ use SuperKernel\Orm\Tests\Fixture\Entity\Setting;
 use SuperKernel\Orm\Tests\Fixture\Mapping\NotAnEntity;
 use SuperKernel\Orm\Tests\Fixture\Mapping\PromotedReadonlyId;
 use SuperKernel\Reflector\Reflector;
+use SuperKernel\Testing\TestContainer;
 use Throwable;
 
 /** Covers what the entity manager refuses before it borrows a database. */
@@ -92,11 +94,19 @@ final class EntityManagerTest extends TestCase
         $this->entities()->insert(new PromotedReadonlyId());
     }
 
-    /** Builds a manager whose items are absent, so any borrowing fails visibly. */
+    /**
+     * Builds a manager whose items are absent, so any borrowing fails visibly.
+     *
+     * @throws ReflectionException When the test container cannot be created
+     */
     private function entities(): EntityManager
     {
         $loader = new MysqlOptionLoader(new ConfigurationRegistry([]));
 
-        return new EntityManager(new MysqlBackend(new MysqlFactory(new MysqlPool(), $loader)), new Reflector());
+        return new EntityManager(
+            new MysqlBackend(new MysqlFactory(new MysqlPool(), $loader)),
+            new Reflector(),
+            TestContainer::create([]),
+        );
     }
 }

@@ -4,20 +4,28 @@ declare(strict_types=1);
 
 namespace SuperKernel\Orm;
 
-use InvalidArgumentException;
+use Psr\Container\ContainerInterface;
 use SuperKernel\Attribute\Provider;
 use SuperKernel\Contract\ReflectorInterface;
 use SuperKernel\Mysql\Exception\MysqlQueryException;
 use SuperKernel\Orm\Backend\BackendInterface;
 use SuperKernel\Orm\Exception\EntityMappingException;
+use SuperKernel\Orm\Exception\EntityNotFoundException;
+use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
+use SuperKernel\Orm\Identity\IdentityKey;
+use SuperKernel\Orm\Identity\IdentityMaps;
+use SuperKernel\Orm\Identity\Snapshots;
 use SuperKernel\Orm\Mapping\ColumnValues;
+use SuperKernel\Orm\Mapping\Criteria;
 use SuperKernel\Orm\Mapping\EntityMetadataRegistry;
-use SuperKernel\Orm\Mapping\EntitySql;
 use SuperKernel\Orm\Mapping\EntityValues;
+use SuperKernel\Orm\Persistence\EntityLoader;
+use SuperKernel\Orm\Persistence\EntityWriter;
 use Throwable;
-use WeakMap;
 
+use function is_string;
 use function sprintf;
+use function strtoupper;
 
 /**
  * Reads and writes entities: classes mapped to a table with Table, Column, and Id attributes.
@@ -27,6 +35,12 @@ use function sprintf;
  * IS NULL, and a list with IN; each value must suit its column, as an int an integer column, so that MySQL compares
  * without converting. Orders are ASC or DESC keyed by property name.
  *
+ * Within a coroutine each row of an item is one object: find(), findBy(), query(), and entity queries return the
+ * entity already read or written for a row as it is, without overwriting it, and refresh() re-reads it. A child
+ * coroutine has its own. Writes run at once. update() and save() write only the columns that changed since the entity
+ * was read or written. A rollback of the item's transaction forgets the coroutine's entities of that item and makes
+ * their next update write every column that was read.
+ *
  * Dates are read in the zone of the entity's Database. A JSON column maps to an array, so an empty JSON object, or one
  * whose keys are consecutive integers from 0, reads as a list, and an integer beyond PHP's range is refused.
  */
@@ -35,14 +49,66 @@ final readonly class EntityManager
 {
     private EntityMetadataRegistry $metadata;
 
-    /** @var WeakMap<object, true> Entities read from rows that lacked some of their columns */
-    private WeakMap $partial;
+    private Snapshots $snapshots;
+
+    private IdentityMaps $maps;
+
+    private EntityLoader $loader;
+
+    private EntityWriter $writer;
 
     /** @internal The container creates the entity manager with its database backend. */
-    public function __construct(private BackendInterface $backend, ReflectorInterface $reflector)
+    public function __construct(
+        private BackendInterface $backend,
+        ReflectorInterface       $reflector,
+        ContainerInterface       $container,
+    )
     {
-        $this->metadata = new EntityMetadataRegistry($reflector);
-        $this->partial = new WeakMap();
+        $this->metadata = new EntityMetadataRegistry($reflector, $container);
+        $this->snapshots = new Snapshots();
+        $this->maps = new IdentityMaps($this->snapshots);
+        $this->loader = new EntityLoader($backend, $this->snapshots, $this->maps);
+        $this->writer = new EntityWriter($backend, $this->snapshots, $this->maps);
+    }
+
+    /**
+     * Return the coroutine's entity of the row when one was read or written, without a statement, and read it
+     * otherwise.
+     *
+     * @template T of object
+     *
+     * @param class-string<T> $class
+     *
+     * @return T|null The entity whose id is the given one, or null when there is none
+     *
+     * @throws EntityMappingException         When the class is not a valid entity or a row cannot be hydrated
+     * @throws InvalidEntityArgumentException When the id does not suit the id column
+     * @throws Throwable                      When acquiring the database or running the query fails
+     */
+    public function find(string $class, int|string $id): ?object
+    {
+        $metadata = $this->metadata->get($class);
+        $connection = $metadata->connection;
+        $timeZone = $this->backend->timeZone($connection);
+        $criterion = ColumnValues::toCriterion($metadata->id, $id, $timeZone);
+        $key = IdentityKey::of($criterion);
+        /** @var T|null $entity */
+        $entity = null === $key ? null : $this->maps->of($connection)->get($class, $key);
+
+        if (null !== $entity) {
+            return $entity;
+        }
+
+        $row = $this->backend
+            ->table($connection, $metadata->table)
+            ->select(...$metadata->columnNames())
+            ->where($metadata->id->column, $criterion)
+            ->first();
+
+        /* @var T|null */
+        return null === $row ? null : $this->loader->load($metadata, [
+            $row,
+        ], $timeZone)[0];
     }
 
     /**
@@ -50,17 +116,20 @@ final readonly class EntityManager
      *
      * @param class-string<T> $class
      *
-     * @return T|null The entity whose id is the given one, or null when there is none
+     * @return T The entity whose id is the given one
      *
-     * @throws EntityMappingException   When the class is not a valid entity or a row cannot be hydrated
-     * @throws InvalidArgumentException When the id does not suit the id column
-     * @throws Throwable                When acquiring the database or running the query fails
+     * @throws EntityNotFoundException        When there is none
+     * @throws EntityMappingException         When the class is not a valid entity or a row cannot be hydrated
+     * @throws InvalidEntityArgumentException When the id does not suit the id column
+     * @throws Throwable                      When acquiring the database or running the query fails
      */
-    public function find(string $class, int|string $id): ?object
+    public function findOrFail(string $class, int|string $id): object
     {
-        return $this->findOneBy($class, [
-            $this->metadata->get($class)->id->property->getName() => $id,
-        ]);
+        return $this->find($class, $id) ?? throw new EntityNotFoundException(sprintf(
+            'No %s has the id %s.',
+            $class,
+            is_string($id) ? '"' . $id . '"' : $id,
+        ));
     }
 
     /**
@@ -72,10 +141,11 @@ final readonly class EntityManager
      *
      * @return T|null The first matching entity, or null when none matches
      *
-     * @throws EntityMappingException   When the class is not a valid entity, a criterion names no column, or a row
-     *                                  cannot be hydrated
-     * @throws InvalidArgumentException When a criterion does not suit its column, or an order direction is invalid
-     * @throws Throwable                When acquiring the database or running the query fails
+     * @throws EntityMappingException         When the class is not a valid entity, a criterion names no column, or a
+     *                                        row cannot be hydrated
+     * @throws InvalidEntityArgumentException When a criterion does not suit its column, or an order direction is
+     *                                        invalid
+     * @throws Throwable                      When acquiring the database or running the query fails
      */
     public function findOneBy(string $class, array $criteria, array $orderBy = []): ?object
     {
@@ -83,6 +153,9 @@ final readonly class EntityManager
     }
 
     /**
+     * PHP stores a numeric string key as an int, so each order key is cast back to the name that was given, which then
+     * names no property.
+     *
      * @template T of object
      *
      * @param class-string<T>       $class
@@ -91,11 +164,13 @@ final readonly class EntityManager
      *
      * @return list<T> Every matching entity
      *
-     * @throws EntityMappingException   When the class is not a valid entity, a criterion names no column, or a row
-     *                                  cannot be hydrated
-     * @throws InvalidArgumentException When a criterion does not suit its column, or an order direction, the limit, or
-     *                                  the offset is invalid
-     * @throws Throwable                When acquiring the database or running the query fails
+     * @throws EntityMappingException         When the class is not a valid entity, a criterion names no column, or a
+     *                                        row cannot be hydrated
+     * @throws InvalidEntityArgumentException When a criterion does not suit its column, or an order direction, the
+     *                                        limit, or the offset is invalid
+     * @throws Throwable                      When acquiring the database or running the query fails
+     *
+     * @noinspection PhpCastIsUnnecessaryInspection
      */
     public function findBy(
         string $class,
@@ -105,9 +180,41 @@ final readonly class EntityManager
         ?int   $offset = null,
     ): array
     {
-        [$sql, $bindings] = EntitySql::select($this->metadata->get($class), $criteria, $orderBy, $limit, $offset);
+        $metadata = $this->metadata->get($class);
+        $orders = [];
 
-        return $this->query($class, $sql, $bindings);
+        foreach ($orderBy as $property => $direction) {
+            $direction = strtoupper($direction);
+
+            if ('ASC' !== $direction && 'DESC' !== $direction) {
+                throw new InvalidEntityArgumentException('An order direction must be ASC or DESC.');
+            }
+
+            $orders[$metadata->column((string) $property)->column] = $direction;
+        }
+
+        if (null !== $limit && 0 > $limit) {
+            throw new InvalidEntityArgumentException('A limit must not be negative.');
+        }
+
+        if (null !== $offset && (null === $limit || 0 > $offset)) {
+            throw new InvalidEntityArgumentException('An offset needs a limit and must not be negative.');
+        }
+
+        $timeZone = $this->backend->timeZone($metadata->connection);
+        $query = Criteria::apply(
+            $metadata,
+            $this->backend->table($metadata->connection, $metadata->table)->select(...$metadata->columnNames()),
+            $criteria,
+            $timeZone,
+        );
+
+        foreach ($orders as $column => $direction) {
+            $query = $query->orderBy((string) $column, $direction);
+        }
+
+        /* @var list<T> */
+        return $this->loader->load($metadata, $query->limit($limit)->offset($offset)->get(), $timeZone);
     }
 
     /**
@@ -116,22 +223,27 @@ final readonly class EntityManager
      *
      * @return int The number of matching rows
      *
-     * @throws EntityMappingException   When the class is not a valid entity or a criterion names no column
-     * @throws InvalidArgumentException When a criterion does not suit its column
-     * @throws Throwable                When acquiring the database or running the query fails
+     * @throws EntityMappingException         When the class is not a valid entity or a criterion names no column
+     * @throws InvalidEntityArgumentException When a criterion does not suit its column
+     * @throws Throwable                      When acquiring the database or running the query fails
      */
     public function count(string $class, array $criteria = []): int
     {
         $metadata = $this->metadata->get($class);
-        [$sql, $bindings] = EntitySql::count($metadata, $criteria);
 
-        return (int) $this->backend->scalar($metadata->connection, $sql, $bindings);
+        return Criteria::apply(
+            $metadata,
+            $this->backend->table($metadata->connection, $metadata->table),
+            $criteria,
+            $this->backend->timeZone($metadata->connection),
+        )->count();
     }
 
     /**
-     * Run SQL on the entity's database and hydrate each row into an entity. Columns that the class maps are set;
-     * properties whose column the row lacks keep their default or stay uninitialized, and such an entity cannot be
-     * updated, since that would overwrite the columns it lacks.
+     * Run SQL on the entity's database and turn each row into an entity. A row whose entity was already read or
+     * written in the coroutine gives that entity unchanged. Columns that the class maps are set; properties whose
+     * column the row lacks keep their default or stay uninitialized, and such an entity's update writes only the
+     * columns that change.
      *
      * @template T of object
      *
@@ -148,26 +260,53 @@ final readonly class EntityManager
     {
         $metadata = $this->metadata->get($class);
         $rows = $this->backend->select($metadata->connection, $sql, $bindings);
-        $timeZone = $this->backend->timeZone($metadata->connection);
-        $entities = [];
 
-        foreach ($rows as $row) {
-            /** @var T $entity */
-            $entity = EntityValues::hydrate($metadata, $row, $timeZone);
-
-            if (!EntityValues::covers($metadata, $row)) {
-                $this->partial->offsetSet($entity, true);
-            }
-
-            $entities[] = $entity;
-        }
-
-        return $entities;
+        /* @var list<T> */
+        return $this->loader->load($metadata, $rows, $this->backend->timeZone($metadata->connection));
     }
 
     /**
-     * Insert the entity's row. When its generated id is null or not initialized, MySQL generates it with
-     * AUTO_INCREMENT and the entity receives it.
+     * @template T of object
+     *
+     * @param class-string<T> $class
+     *
+     * @return EntityQuery<T> A query of every entity of the class, which names properties
+     *
+     * @throws EntityMappingException When the class is not a valid entity
+     * @throws Throwable              When acquiring the database fails
+     */
+    public function from(string $class): EntityQuery
+    {
+        $metadata = $this->metadata->get($class);
+
+        /* @var EntityQuery<T> */
+        return new EntityQuery(
+            $metadata,
+            $this->backend->table($metadata->connection, $metadata->table),
+            $this->loader,
+            $this->backend->timeZone($metadata->connection),
+        );
+    }
+
+    /**
+     * @template T of object
+     *
+     * @param class-string<T> $class
+     *
+     * @return Repository<T> The repository of the class
+     *
+     * @throws EntityMappingException When the class is not a valid entity
+     */
+    public function repository(string $class): Repository
+    {
+        $this->metadata->get($class);
+
+        return new Repository($this, $class);
+    }
+
+    /**
+     * Insert the entity's row, after setting its CreatedAt and UpdatedAt columns when they hold no date. When its
+     * generated id is null or not initialized, MySQL generates it with AUTO_INCREMENT and the entity receives it.
      *
      * @throws EntityMappingException When the class is not a valid entity, a property is not initialized, a readonly
      *                                generated id is already set, or MySQL generated no AUTO_INCREMENT value for a
@@ -176,81 +315,41 @@ final readonly class EntityManager
      */
     public function insert(object $entity): void
     {
-        $metadata = $this->metadata->get($entity::class);
-        $property = $metadata->id->property;
-        $generate = $metadata->generated && null === EntityValues::identifier($metadata, $entity);
-
-        // A readonly id that holds null cannot receive the generated value, and the row would exist all the same.
-        if ($generate && $property->isReadOnly() && $property->isInitialized($entity)) {
-            throw new EntityMappingException(sprintf(
-                '%s::$%s is a readonly generated id that already holds null; leave it uninitialized until insert().',
-                $entity::class,
-                $property->getName(),
-            ));
-        }
-
-        [$sql, $bindings] = EntitySql::insert($metadata, EntityValues::extract($metadata, $entity, !$generate));
-        $this->backend->execute($metadata->connection, $sql, $bindings);
-
-        if ($generate) {
-            $id = $this->backend->lastInsertId($metadata->connection);
-
-            if ('0' === $id) {
-                throw new EntityMappingException(sprintf(
-                    'MySQL generated no AUTO_INCREMENT value for the %s row; an id without AUTO_INCREMENT needs'
-                    . ' #[Id(generated: false)] and a value before insert().',
-                    $entity::class,
-                ));
-            }
-
-            $property->setValue($entity, ColumnValues::toProperty(
-                $metadata->id,
-                $id,
-                $this->backend->timeZone($metadata->connection),
-            ));
-        }
+        $this->writer->insert($this->metadata->get($entity::class), $entity);
     }
 
     /**
-     * Update every column of the entity's row, found by its id.
+     * Update the columns of the entity's row, found by its id, that changed since the entity was read or written, and
+     * every column of an entity that was neither, such as one created with new or unserialized. When another column
+     * changes, the UpdatedAt column is set unless it changed too. When nothing changed, no statement runs.
      *
-     * @throws EntityMappingException When the class is not a valid entity, the entity has no id, it was read without
-     *                                all of its columns, or a property is not initialized
+     * @throws EntityMappingException When the class is not a valid entity, the entity has no id, or a property that
+     *                                must be written is not initialized
      * @throws Throwable              When acquiring the database or running the statement fails
      */
     public function update(object $entity): void
     {
-        if (isset($this->partial[$entity])) {
-            throw new EntityMappingException(sprintf(
-                'The %s was read without all of its columns, so updating it would overwrite the ones it lacks; read'
-                . ' it with find() or findBy() first.',
-                $entity::class,
-            ));
-        }
-
-        $metadata = $this->metadata->get($entity::class);
-        $id = EntityValues::identifier($metadata, $entity) ?? throw new EntityMappingException(sprintf(
-            'The %s to update has no id.',
-            $entity::class,
-        ));
-        $values = EntityValues::extract($metadata, $entity, false);
-
-        if ([] !== $values) {
-            [$sql, $bindings] = EntitySql::update($metadata, $values, $id);
-            $this->backend->execute($metadata->connection, $sql, $bindings);
-        }
+        $this->writer->update($this->metadata->get($entity::class), $entity);
     }
 
     /**
-     * Insert the entity when its generated id is null or not initialized, and update its row otherwise.
+     * Update the entity when it was read or written and has an id; otherwise insert it when its generated id is null or
+     * not initialized, and update every column when that id holds a value.
      *
-     * @throws EntityMappingException When the class is not a valid entity, its id is not generated, it was read
-     *                                without all of its columns, or a property is not initialized
+     * @throws EntityMappingException When the class is not a valid entity, it was neither read nor written and its id
+     *                                is not generated, or a property is not initialized
      * @throws Throwable              When acquiring the database or running the statement fails
      */
     public function save(object $entity): void
     {
         $metadata = $this->metadata->get($entity::class);
+        $id = EntityValues::identifier($metadata, $entity);
+
+        if (null !== $id && null !== $this->snapshots->get($entity)) {
+            $this->writer->update($metadata, $entity);
+
+            return;
+        }
 
         if (!$metadata->generated) {
             throw new EntityMappingException(sprintf(
@@ -259,27 +358,83 @@ final readonly class EntityManager
             ));
         }
 
-        if (null === EntityValues::identifier($metadata, $entity)) {
-            $this->insert($entity);
+        if (null === $id) {
+            $this->writer->insert($metadata, $entity);
         } else {
-            $this->update($entity);
+            $this->writer->update($metadata, $entity);
         }
     }
 
     /**
-     * Delete the entity's row, found by its id.
+     * Delete the entity's row, found by its id, and forget the entity.
      *
      * @throws EntityMappingException When the class is not a valid entity or the entity has no id
      * @throws Throwable              When acquiring the database or running the statement fails
      */
     public function delete(object $entity): void
     {
+        $this->writer->delete($this->metadata->get($entity::class), $entity);
+    }
+
+    /**
+     * Read the entity's row again and overwrite every column property, apart from a readonly one that holds a value,
+     * discarding its changes; it becomes the coroutine's entity of the row.
+     *
+     * @throws EntityNotFoundException When its row no longer exists
+     * @throws EntityMappingException  When the class is not a valid entity, the entity has no id, or the row cannot be
+     *                                 hydrated
+     * @throws Throwable               When acquiring the database or running the query fails
+     */
+    public function refresh(object $entity): void
+    {
         $metadata = $this->metadata->get($entity::class);
         $id = EntityValues::identifier($metadata, $entity) ?? throw new EntityMappingException(sprintf(
-            'The %s to delete has no id.',
+            'The %s to refresh has no id.',
             $entity::class,
         ));
-        [$sql, $bindings] = EntitySql::delete($metadata, $id);
-        $this->backend->execute($metadata->connection, $sql, $bindings);
+        $connection = $metadata->connection;
+        $timeZone = $this->backend->timeZone($connection);
+        $criterion = ColumnValues::toCriterion($metadata->id, $id, $timeZone);
+        $row = $this->backend
+            ->table($connection, $metadata->table)
+            ->select(...$metadata->columnNames())
+            ->where($metadata->id->column, $criterion)
+            ->first() ?? throw new EntityNotFoundException(sprintf(
+                'The %s to refresh no longer has its row.',
+                $entity::class,
+            ));
+        EntityValues::fill($metadata, $entity, $row, $timeZone);
+        $this->snapshots->take($metadata, $entity, $timeZone);
+        $map = $this->maps->of($connection);
+        $key = IdentityKey::of($criterion);
+
+        if (null === $key) {
+            $map->track($entity);
+        } else {
+            $map->put($metadata->class->getName(), $key, $entity);
+        }
+
+        $this->backend->afterRollBack($connection, $map->onRollBack);
+    }
+
+    /**
+     * Forget the entity as the coroutine's entity of its row, so that the next read creates another object.
+     *
+     * @throws EntityMappingException When the class is not a valid entity
+     */
+    public function detach(object $entity): void
+    {
+        $this->maps->of($this->metadata->get($entity::class)->connection)->remove($entity);
+    }
+
+    /**
+     * Forget the coroutine's entities, so that later reads create new objects, as a long-running coroutine does to
+     * release them.
+     *
+     * @param string|null $connection The configuration item as the entities' Table names it; null forgets every item
+     */
+    public function clear(?string $connection = null): void
+    {
+        $this->maps->clear($connection);
     }
 }

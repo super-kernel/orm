@@ -4,34 +4,27 @@ declare(strict_types=1);
 
 namespace SuperKernel\Orm\Tests\Integration;
 
-use Closure;
 use DateTimeImmutable;
-use InvalidArgumentException;
 use ReflectionProperty;
 use RuntimeException;
-use SuperKernel\Mysql\Config\MysqlConfig;
-use SuperKernel\Mysql\Config\MysqlOptionLoader;
-use SuperKernel\Mysql\Database;
 use SuperKernel\Mysql\Factory\MysqlFactory;
-use SuperKernel\Mysql\Pool\MysqlPool;
-use SuperKernel\Orm\Backend\MysqlBackend;
 use SuperKernel\Orm\EntityManager;
 use SuperKernel\Orm\Exception\EntityMappingException;
-use SuperKernel\Orm\Tests\Fixture\ConfigurationRegistry;
+use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
+use SuperKernel\Orm\Exception\OrmExceptionInterface;
 use SuperKernel\Orm\Tests\Fixture\Entity\ArchivedNote;
 use SuperKernel\Orm\Tests\Fixture\Entity\Member;
 use SuperKernel\Orm\Tests\Fixture\Entity\MemberLevel;
 use SuperKernel\Orm\Tests\Fixture\Entity\MemberStatus;
 use SuperKernel\Orm\Tests\Fixture\Entity\Setting;
 use SuperKernel\Orm\Tests\Fixture\Entity\Token;
-use SuperKernel\Orm\Tests\Support\CoroutineTestCase;
+use SuperKernel\Orm\Tests\Support\EntityTestCase;
 use SuperKernel\Orm\Tests\Support\MysqlServer;
-use SuperKernel\Reflector\Reflector;
 use Throwable;
 
 use function array_map;
 
-final class EntityManagerTest extends CoroutineTestCase
+final class EntityManagerTest extends EntityTestCase
 {
     /** @throws Throwable When a statement or the pool fails */
     public function testStoresFindsChangesAndRemovesEntities(): void
@@ -60,6 +53,10 @@ final class EntityManagerTest extends CoroutineTestCase
                 $linus->id,
             ]);
 
+            self::assertSame($ada, $entities->find(Member::class, 1));
+
+            // Forgetting the coroutine's entities makes find() read the row into a new object.
+            $entities->clear();
             $found = $entities->find(Member::class, 1);
             self::assertInstanceOf(Member::class, $found);
             self::assertNotSame($ada, $found);
@@ -116,6 +113,7 @@ final class EntityManagerTest extends CoroutineTestCase
     {
         $this->withEntities(static function (EntityManager $entities): void {
             $entities->insert(self::member('Ada'));
+            $entities->clear();
 
             $members = $entities->query(Member::class, 'SELECT id, name FROM members WHERE name = ?', [
                 'Ada',
@@ -149,30 +147,39 @@ final class EntityManagerTest extends CoroutineTestCase
     }
 
     /** @throws Throwable When a statement or the pool fails */
-    public function testAnEntityReadWithoutAllItsColumnsIsNotUpdated(): void
+    public function testAnEntityReadWithoutAllItsColumnsUpdatesOnlyWhatChanged(): void
     {
         $this->withEntities(static function (EntityManager $entities): void {
             $ada = self::member('Ada');
             $ada->admin = true;
+            $ada->status = MemberStatus::Blocked;
             $entities->insert($ada);
+            $entities->clear();
             [$partial] = $entities->query(Member::class, 'SELECT id, name FROM members WHERE id = ?', [
                 $ada->id,
             ]);
             self::assertInstanceOf(Member::class, $partial);
+            self::assertNotSame($ada, $partial);
+            // The columns that the row lacked keep their defaults, which an update leaves out unless they change.
+            self::assertSame(MemberStatus::Active, $partial->status);
             $partial->name = 'Ada Lovelace';
+            $entities->save($partial);
+            // A partial entity never becomes the entity of its row, so find() reads the row.
+            $entities->clear();
+            $found = $entities->find(Member::class, $ada->id);
 
-            try {
-                $entities->save($partial);
-                self::fail('Saving an entity read without all its columns must fail.');
-            } catch (EntityMappingException $exception) {
-                self::assertSame(
-                    'The ' . Member::class . ' was read without all of its columns, so updating it would overwrite the'
-                    . ' ones it lacks; read it with find() or findBy() first.',
-                    $exception->getMessage(),
-                );
-            }
+            self::assertNotSame($partial, $found);
+            self::assertSame('Ada Lovelace', $found?->name);
+            self::assertTrue($found->admin);
+            self::assertSame(MemberStatus::Blocked, $found->status);
 
-            self::assertTrue($entities->find(Member::class, $ada->id)?->admin);
+            // A column that the row lacked is written once its property changes from what it held.
+            $partial->points = 2.5;
+            $entities->save($partial);
+            $entities->refresh($found);
+
+            self::assertSame(2.5, $found->points);
+            self::assertTrue($found->admin);
 
             $entities->delete($partial);
 
@@ -194,7 +201,8 @@ final class EntityManagerTest extends CoroutineTestCase
             try {
                 $entities->find(Member::class, '1abc');
                 self::fail('An id that MySQL would convert must be refused.');
-            } catch (InvalidArgumentException $exception) {
+            } catch (OrmExceptionInterface $exception) {
+                self::assertInstanceOf(InvalidEntityArgumentException::class, $exception);
                 self::assertSame(
                     'The criterion for ' . Member::class . '::$id must be an int or its digits; string was given.',
                     $exception->getMessage(),
@@ -245,6 +253,7 @@ final class EntityManagerTest extends CoroutineTestCase
                 ],
             ));
 
+            $entities->clear();
             $found = $entities->find(Member::class, $member->id);
 
             self::assertInstanceOf(Member::class, $found);
@@ -321,47 +330,5 @@ final class EntityManagerTest extends CoroutineTestCase
     private static function names(array $members): array
     {
         return array_map(static fn(Member $member): string => $member->name, $members);
-    }
-
-    /**
-     * Run the test in a coroutine against fresh tables, with the default item and an archive item.
-     *
-     * @param Closure(EntityManager, MysqlFactory): void $test
-     *
-     * @throws Throwable When the test or closing the pool fails
-     */
-    private function withEntities(Closure $test, ?MysqlConfig $primary = null): void
-    {
-        $registry = new ConfigurationRegistry([
-            'primary' => $primary ?? MysqlServer::config(),
-            'archive' => MysqlServer::config(),
-        ]);
-        $pool = new MysqlPool();
-        $mysql = new MysqlFactory($pool, new MysqlOptionLoader($registry));
-        $entities = new EntityManager(new MysqlBackend($mysql), new Reflector());
-
-        $this->runCoroutine(static function () use ($test, $pool, $mysql, $entities): void {
-            try {
-                self::createTables($mysql->get());
-                $test($entities, $mysql);
-            } finally {
-                $pool->close();
-            }
-        });
-    }
-
-    private static function createTables(Database $database): void
-    {
-        foreach ([
-            'members' => 'id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(40) NOT NULL, score DOUBLE NULL,'
-                . ' admin TINYINT(1) NOT NULL, joined_at DATETIME(6) NOT NULL, status VARCHAR(10) NOT NULL,'
-                . ' level TINYINT NOT NULL, tags JSON NOT NULL',
-            'archived_notes' => 'id INT AUTO_INCREMENT PRIMARY KEY, text VARCHAR(40) NOT NULL',
-            'settings'       => 'setting_key VARCHAR(40) PRIMARY KEY, value VARCHAR(40) NOT NULL',
-            'tokens'         => 'id CHAR(36) NOT NULL DEFAULT (UUID()) PRIMARY KEY, label VARCHAR(40) NOT NULL',
-        ] as $table => $columns) {
-            $database->execute('DROP TABLE IF EXISTS ' . $table);
-            $database->execute('CREATE TABLE ' . $table . ' (' . $columns . ')');
-        }
     }
 }

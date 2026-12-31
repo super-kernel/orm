@@ -16,18 +16,18 @@ The package runs on [`super-kernel/mysql`](https://github.com/super-kernel/mysql
 
 ## What it provides
 
-- `EntityManager`, which finds, counts, saves, and deletes objects mapped by the `Table`, `Column`, and `Id` attributes, and turns the rows of any SQL into such objects.
-- Entities of any configuration item, chosen with `Table(connection:)`, on the coroutine's database of that item and so in its transaction.
-- Typed properties as columns: `int`, `float`, `string`, `bool`, `array` for JSON, `DateTimeImmutable` in the item's time zone, and backed enums.
-- Criteria checked against their columns, so that MySQL never converts a value before comparing it.
-- Ids that MySQL generates with AUTO_INCREMENT, or that the application assigns.
-- Mapping errors raised as one exception when a class is first used.
+- `EntityManager`, which finds, counts, saves, deletes, refreshes, and detaches objects mapped by the `Table`, `Column`, and `Id` attributes, and turns the rows of any SQL into such objects.
+- Entity queries and repositories that filter, order, lock, and page by property name, with criteria checked against their columns, so that MySQL never converts a value before comparing it.
+- One object per row in each coroutine, and updates that write only the columns that changed.
+- Typed properties as columns: `int`, `float`, `string`, `bool`, `array` for JSON, `DateTimeImmutable` in the item's time zone, backed enums, and any other type through a column type class of your own.
+- `CreatedAt` and `UpdatedAt` timestamps, and ids that MySQL generates with AUTO_INCREMENT or that the application assigns.
+- Entities of any configuration item, chosen with `Table(connection:)`, on the coroutine's database of that item and so in its transaction; mapping errors are raised as one exception when a class is first used.
 
 It does not provide:
 
 - databases other than MySQL, or schema migrations, which [`super-kernel/mysql-migration`](https://github.com/super-kernel/mysql-migration) provides;
 - relations, lazy loading, composite keys, or inheritance between entities;
-- an identity map or change tracking: each read returns new objects, and an update writes every column;
+- updates or deletes of many rows through an entity query, or a unit of work that defers writes: each write runs at once;
 - an Active Record base class or a static proxy.
 
 ## Quick start
@@ -139,23 +139,36 @@ It prints `Hello from MySQL`.
 
 | Name | Kind | Purpose |
 | --- | --- | --- |
-| `SuperKernel\Orm\EntityManager` | Class | `find()`, `findOneBy()`, `findBy()`, `count()`, `query()`, `save()`, `insert()`, `update()`, and `delete()` for entities. |
-| `SuperKernel\Orm\Attribute\Table` | Attribute | Maps an entity class to a table, and with `connection:` to a named item. |
-| `SuperKernel\Orm\Attribute\Column` | Attribute | Maps a property to a column, named after the property unless a name is given. |
+| `SuperKernel\Orm\EntityManager` | Class | `find()`, `findOrFail()`, `findOneBy()`, `findBy()`, `count()`, `query()`, `from()`, `repository()`, `save()`, `insert()`, `update()`, `delete()`, `refresh()`, `detach()`, and `clear()` for entities. |
+| `SuperKernel\Orm\EntityQuery` | Class | An immutable query of one entity class from `from()`: `where()` and its variants by property name, `orderBy()`, `limit()`, `offset()`, locks, `get()`, `first()`, `firstOrFail()`, `count()`, `exists()`, and `paginate()`. |
+| `SuperKernel\Orm\Repository` | Class | The reads of one entity class from `repository()`: `find()`, `findOrFail()`, `findOneBy()`, `findBy()`, `count()`, and `query()`. |
+| `SuperKernel\Orm\Page` | Class | One page from `paginate()`: `items`, `total`, `perPage`, `page`, and `lastPage()`. |
+| `SuperKernel\Orm\Attribute\Table` | Attribute | Maps an entity class to a table, or `schema.table`, and with `connection:` to a named item. |
+| `SuperKernel\Orm\Attribute\Column` | Attribute | Maps a property to a column, named after the property unless a name is given, and with `type:` converted by a column type class. |
 | `SuperKernel\Orm\Attribute\Id` | Attribute | Marks the id column; `generated: false` declares an id that MySQL does not generate. |
+| `SuperKernel\Orm\Attribute\CreatedAt` | Attribute | Marks the date column that `insert()` sets when it holds no date. |
+| `SuperKernel\Orm\Attribute\UpdatedAt` | Attribute | Marks the date column that `insert()` sets when it holds no date, and every update that writes another column. |
+| `SuperKernel\Orm\Contract\ColumnTypeInterface` | Interface | Converts a column's values with `toProperty()`, `toDatabase()`, and `toCriterion()`, each given a `SuperKernel\Orm\ColumnContext` with the `property`, `column`, and `timeZone`. |
+| `SuperKernel\Orm\Exception\EntityNotFoundException` | Exception | Reports that `findOrFail()`, `firstOrFail()`, or `refresh()` found no row. |
 | `SuperKernel\Orm\Exception\EntityMappingException` | Exception | Reports an invalid mapping, or a value that its column cannot hold. |
+| `SuperKernel\Orm\Exception\InvalidEntityArgumentException` | Exception | Reports a refused argument, such as a criterion that does not suit its column; it extends PHP's `InvalidArgumentException`. |
+| `SuperKernel\Orm\Exception\InvalidEntityQueryException` | Exception | Reports an entity query that cannot be written, such as an offset without a limit; it extends PHP's `LogicException`. |
 | `SuperKernel\Orm\Exception\OrmExceptionInterface` | Interface | Implemented by every exception that the package raises itself. |
 
 ## Behavior to know
 
-- `save()` inserts an entity whose generated id is null or not initialized, which then receives its AUTO_INCREMENT value, and updates any other; an id that MySQL does not generate needs `#[Id(generated: false)]`, `insert()`, and `update()`. Entity operations use the coroutine's database of their item and so share its transaction. A criterion must suit its column, such as an int for an integer column, or it raises `InvalidArgumentException`, and an entity that `query()` read without all its columns cannot be updated. A JSON column maps to an array, so an empty JSON object reads as a list. An invalid mapping raises `SuperKernel\Orm\Exception\EntityMappingException` when the class is first used.
-- A failing statement raises the exception of [`super-kernel/mysql`](https://github.com/super-kernel/mysql) unchanged: `SuperKernel\Mysql\Exception\MysqlQueryException` with its `sqlState` and `driverCode`, so a retry on a deadlock catches the same type as with SQL. The exceptions that the package raises itself implement `OrmExceptionInterface`.
-- Entity operations run only inside a coroutine; elsewhere they raise the `SuperKernel\Pool\Exception\PoolException` with which [`super-kernel/mysql`](https://github.com/super-kernel/mysql) refuses to lend a database.
+- Within a coroutine, each item keeps one object per row: `find()` of a row already read or written runs no statement, and every read returns that object as it is, keeping unsaved changes and ignoring what SQL changed since; `refresh()` reads the row again, or raises `EntityNotFoundException` with `The Src\Entity\Note to refresh no longer has its row.` `detach()` forgets one entity, `clear()` every entity of the coroutine, and `clear('archive')` those of one item, as a long-running coroutine does to free memory. Every other coroutine, a child coroutine included, has its own objects. A rollback, also to a savepoint, forgets the item's entities, and their next update writes every column they read again.
+- `update()` and `save()` write only the columns that changed since the entity was last read or written, and run no statement when none changed, so a column that SQL changed meanwhile keeps its value unless the entity changed it too. An entity that was neither read nor written updates every column. An entity that `query()` read without all its columns updates only the columns that changed, and never becomes the object of its row.
+- `save()` updates an entity that was read or written and has an id; otherwise it inserts one whose generated id is null or not initialized, which then receives its AUTO_INCREMENT value, and updates any other. A new entity whose id MySQL does not generate, declared with `#[Id(generated: false)]`, needs `insert()`. `CreatedAt` and `UpdatedAt` take the current second in the item's time zone: `insert()` sets each that holds no date, and an update that writes a column sets `UpdatedAt` unless the entity changed it.
+- A criterion of `findBy()` or an entity query must suit its column, such as an int for an integer column, or it raises `InvalidEntityArgumentException`; a JSON column cannot be a criterion, and an entity query compares with null only through `whereNull()`. `findOrFail()` raises `EntityNotFoundException` with `No Src\Entity\Note has the id 5.`, and `firstOrFail()` with `No Src\Entity\Note matches the query.` A JSON column maps to an array, so an empty JSON object reads as a list.
+- A column type named by `Column(type:)` is created through the container, so it may take services; null never reaches it, and the exceptions that it throws pass unchanged. An invalid mapping raises `SuperKernel\Orm\Exception\EntityMappingException` when the class is first used, as does a table other than `name` or `schema.name`, or a column whose name holds more than letters, digits, `_`, `$`, and non-ASCII characters; so `#[Table('a.b')]` names the table `b` of the schema `a`.
+- A failing statement raises the exception of [`super-kernel/mysql`](https://github.com/super-kernel/mysql) unchanged: `SuperKernel\Mysql\Exception\MysqlQueryException` with its `sqlState` and `driverCode`, so a retry on a deadlock catches the same type as with SQL. Every other exception that the package raises implements `OrmExceptionInterface`, also when an entity query refuses an argument or cannot be written, which it reports before any statement runs; what a column type or a condition callback throws passes unchanged.
+- Entity operations use the coroutine's database of their item and so share its transaction, and run only inside a coroutine. The database's own refusals pass unchanged, as for every other entity operation: outside a coroutine the `SuperKernel\Pool\Exception\PoolException` with which [`super-kernel/mysql`](https://github.com/super-kernel/mysql) refuses to lend a database, and its `LogicException` for a database used in another coroutine or after its coroutine ended. An entity query takes the database when `from()` builds it, so build it in the coroutine that runs it.
 - A mapping is read from the class when it is first used, so entity classes need no build. `EntityManager` is found in the build metadata: run `skernel build` again after installing the package, or start with `skernel run`, which builds first.
 
 ## Documentation
 
-The developer documentation covers entity mapping, criteria and conversions, transactions, the error messages, and what not to do: [SuperKernel ORM](https://github.com/super-kernel/.github/blob/main/docs/en/components/orm.md).
+The developer documentation covers entity mapping, entity queries and repositories, the identity map and change tracking, column types and timestamps, criteria and conversions, transactions, the error messages, and what not to do: [SuperKernel ORM](https://github.com/super-kernel/.github/blob/main/docs/en/components/orm.md).
 
 ## License
 

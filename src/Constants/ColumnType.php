@@ -18,4 +18,5 @@ enum ColumnType
     case DateTime;
     case Enum;
     case Json;
+    case Custom;
 }

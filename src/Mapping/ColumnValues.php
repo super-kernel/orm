@@ -7,10 +7,11 @@ namespace SuperKernel\Orm\Mapping;
 use DateTimeImmutable;
 use DateTimeInterface;
 use DateTimeZone;
-use InvalidArgumentException;
 use JsonException;
+use SuperKernel\Orm\ColumnContext;
 use SuperKernel\Orm\Constants\ColumnType;
 use SuperKernel\Orm\Exception\EntityMappingException;
+use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
 use ValueError;
 
 use function get_debug_type;
@@ -42,7 +43,8 @@ final class ColumnValues
 {
     /**
      * The is_string() check keeps the integer cast away from values that cannot be cast, and the arm that refuses a
-     * missing enum class narrows it for the arms after it.
+     * missing enum class narrows it for the arms after it. A column type converts a non-null value itself, and what it
+     * throws passes unchanged.
      *
      * @param DateTimeZone $timeZone The zone in which MySQL's date and time text is read
      *
@@ -55,6 +57,14 @@ final class ColumnValues
     {
         if (null === $value) {
             return $column->nullable ? null : throw ConversionFailure::of($column);
+        }
+
+        if (null !== $column->converter) {
+            return $column->converter->toProperty($value, new ColumnContext(
+                $column->property,
+                $column->column,
+                $timeZone,
+            ));
         }
 
         // MySQL returns integer columns as int, but DECIMAL columns and some expressions as text.
@@ -87,7 +97,8 @@ final class ColumnValues
                     !$column->integerEnum && is_string($value) => $column->enum::from($value),
                     default                                    => throw ConversionFailure::of($column),
                 },
-                ColumnType::Json => self::json($column, $value),
+                ColumnType::Json   => self::json($column, $value),
+                ColumnType::Custom => throw ConversionFailure::of($column),
             };
         } catch (JsonException|ValueError $exception) {
             throw ConversionFailure::of($column, $exception);
@@ -95,12 +106,23 @@ final class ColumnValues
     }
 
     /**
-     * Encode an array for a JSON column; pass every other value on, which the statement bindings convert.
+     * Encode an array for a JSON column, and let a column type convert a non-null value; pass every other value on,
+     * which the statement bindings convert.
+     *
+     * @param DateTimeZone $timeZone The zone of the entity's database, which a column type receives
      *
      * @throws EntityMappingException When an array cannot be encoded as JSON
      */
-    public static function toDatabase(ColumnMetadata $column, mixed $value): mixed
+    public static function toDatabase(ColumnMetadata $column, mixed $value, DateTimeZone $timeZone): mixed
     {
+        if (null !== $value && null !== $column->converter) {
+            return $column->converter->toDatabase($value, new ColumnContext(
+                $column->property,
+                $column->column,
+                $timeZone,
+            ));
+        }
+
         if (null === $value || ColumnType::Json !== $column->type) {
             return $value;
         }
@@ -124,17 +146,27 @@ final class ColumnValues
      * Check a non-null criterion against its column's type, converting only where that is exact, so that MySQL never
      * converts it before comparing, as it would compare text with the number 0 as a number. The is_string() check
      * keeps the integer cast away from values that cannot be cast, such as objects, and the arm that refuses a missing
-     * enum class narrows it for the arms after it.
+     * enum class narrows it for the arms after it. A column type converts the value itself.
+     *
+     * @param DateTimeZone $timeZone The zone of the entity's database, which a column type receives
      *
      * @return mixed The value to bind
      *
-     * @throws InvalidArgumentException When the value does not suit the column
+     * @throws InvalidEntityArgumentException When the value does not suit the column
      *
      * @noinspection PhpConditionCheckedByNextConditionInspection
      * @noinspection PhpDuplicateMatchArmBodyInspection
      */
-    public static function toCriterion(ColumnMetadata $column, mixed $value): mixed
+    public static function toCriterion(ColumnMetadata $column, mixed $value, DateTimeZone $timeZone): mixed
     {
+        if (null !== $column->converter) {
+            return $column->converter->toCriterion($value, new ColumnContext(
+                $column->property,
+                $column->column,
+                $timeZone,
+            ));
+        }
+
         $criterion = match ($column->type) {
             ColumnType::Integer => match (true) {
                 is_int($value)                                        => $value,
@@ -151,10 +183,10 @@ final class ColumnValues
                 ($column->integerEnum ? is_int($value) : is_string($value)) => $column->enum::tryFrom($value),
                 default                                                     => null,
             },
-            ColumnType::Json => null,
+            ColumnType::Json, ColumnType::Custom => null,
         };
 
-        return $criterion ?? throw new InvalidArgumentException(sprintf(
+        return $criterion ?? throw new InvalidEntityArgumentException(sprintf(
             'The criterion for %s::$%s must be %s; %s was given.',
             $column->property->class,
             $column->property->name,
@@ -166,6 +198,7 @@ final class ColumnValues
                 ColumnType::DateTime => 'a DateTimeInterface',
                 ColumnType::Enum     => 'a case of ' . $column->enum . ' or its value',
                 ColumnType::Json     => 'no JSON value',
+                ColumnType::Custom   => 'a value that its column type converts',
             },
             get_debug_type($value),
         ));

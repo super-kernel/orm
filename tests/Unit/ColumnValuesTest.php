@@ -6,11 +6,13 @@ namespace SuperKernel\Orm\Tests\Unit;
 
 use DateTimeImmutable;
 use DateTimeZone;
-use InvalidArgumentException;
 use JsonException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionException;
 use SuperKernel\Orm\Exception\EntityMappingException;
+use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
+use SuperKernel\Orm\Exception\OrmExceptionInterface;
 use SuperKernel\Orm\Mapping\ColumnMetadata;
 use SuperKernel\Orm\Mapping\ColumnValues;
 use SuperKernel\Orm\Mapping\EntityMetadataRegistry;
@@ -18,6 +20,7 @@ use SuperKernel\Orm\Tests\Fixture\Entity\Member;
 use SuperKernel\Orm\Tests\Fixture\Entity\MemberLevel;
 use SuperKernel\Orm\Tests\Fixture\Entity\MemberStatus;
 use SuperKernel\Reflector\Reflector;
+use SuperKernel\Testing\TestContainer;
 use ValueError;
 
 use const INF;
@@ -120,6 +123,7 @@ final class ColumnValuesTest extends TestCase
         ];
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     #[DataProvider('convertibleValues')]
     public function testConvertsAColumnValueForItsProperty(string $property, mixed $value, mixed $expected): void
     {
@@ -150,6 +154,7 @@ final class ColumnValuesTest extends TestCase
         ];
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     #[DataProvider('dates')]
     public function testReadsDateTextInTheGivenZone(string $text, string $expected): void
     {
@@ -237,6 +242,7 @@ final class ColumnValuesTest extends TestCase
         ];
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     #[DataProvider('unconvertibleValues')]
     public function testRejectsAValueThatThePropertyCannotTake(string $property, mixed $value): void
     {
@@ -251,6 +257,7 @@ final class ColumnValuesTest extends TestCase
         ColumnValues::toProperty($column, $value, new DateTimeZone('UTC'));
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     public function testRejectsATimeThatADaylightSavingChangeSkips(): void
     {
         $this->expectException(EntityMappingException::class);
@@ -277,7 +284,11 @@ final class ColumnValuesTest extends TestCase
         ];
     }
 
-    /** @param class-string $cause */
+    /**
+     * @param class-string $cause
+     *
+     * @throws ReflectionException When the test container cannot be created
+     */
     #[DataProvider('failingConversions')]
     public function testKeepsTheCauseOfAFailedConversion(string $property, mixed $value, string $cause): void
     {
@@ -289,6 +300,7 @@ final class ColumnValuesTest extends TestCase
         }
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     public function testEncodesAnArrayForAJsonColumn(): void
     {
         self::assertSame(
@@ -297,25 +309,30 @@ final class ColumnValuesTest extends TestCase
                 'path'  => '/srv/app',
                 'name'  => '名前',
                 'ratio' => 1.0,
-            ]),
+            ], new DateTimeZone('UTC')),
         );
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     public function testPassesOtherValuesOnUnchanged(): void
     {
         $date = new DateTimeImmutable('2026-12-01 10:00:00');
 
-        self::assertSame($date, ColumnValues::toDatabase($this->column('joinedAt'), $date));
-        self::assertSame(MemberStatus::Active, ColumnValues::toDatabase($this->column('status'), MemberStatus::Active));
-        self::assertNull(ColumnValues::toDatabase($this->column('tags'), null));
+        self::assertSame($date, ColumnValues::toDatabase($this->column('joinedAt'), $date, new DateTimeZone('UTC')));
+        self::assertSame(
+            MemberStatus::Active,
+            ColumnValues::toDatabase($this->column('status'), MemberStatus::Active, new DateTimeZone('UTC')),
+        );
+        self::assertNull(ColumnValues::toDatabase($this->column('tags'), null, new DateTimeZone('UTC')));
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     public function testRejectsAnArrayThatJsonCannotEncode(): void
     {
         try {
             ColumnValues::toDatabase($this->column('tags'), [
                 'name' => "\xB1",
-            ]);
+            ], new DateTimeZone('UTC'));
             self::fail('Invalid UTF-8 must not be encoded.');
         } catch (EntityMappingException $exception) {
             self::assertSame(
@@ -388,10 +405,14 @@ final class ColumnValuesTest extends TestCase
         ];
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     #[DataProvider('criteria')]
     public function testChecksACriterionAgainstItsColumn(string $property, mixed $value, mixed $expected): void
     {
-        self::assertSame($expected, ColumnValues::toCriterion($this->column($property), $value));
+        self::assertSame(
+            $expected,
+            ColumnValues::toCriterion($this->column($property), $value, new DateTimeZone('UTC')),
+        );
     }
 
     /** @return iterable<string, array{string, mixed}> */
@@ -439,26 +460,36 @@ final class ColumnValuesTest extends TestCase
         ];
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     #[DataProvider('unsuitableCriteria')]
     public function testRejectsACriterionThatMysqlWouldConvert(string $property, mixed $value): void
     {
-        $this->expectException(InvalidArgumentException::class);
+        $this->expectException(InvalidEntityArgumentException::class);
 
-        ColumnValues::toCriterion($this->column($property), $value);
+        ColumnValues::toCriterion($this->column($property), $value, new DateTimeZone('UTC'));
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     public function testNamesTheColumnTypeThatACriterionNeeds(): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessageIs(
-            'The criterion for ' . Member::class . '::$id must be an int or its digits; string was given.',
-        );
-
-        ColumnValues::toCriterion($this->column('id'), '1abc');
+        try {
+            ColumnValues::toCriterion($this->column('id'), '1abc', new DateTimeZone('UTC'));
+            self::fail('A criterion that MySQL would convert must be refused.');
+        } catch (OrmExceptionInterface $exception) {
+            self::assertInstanceOf(InvalidEntityArgumentException::class, $exception);
+            self::assertSame(
+                'The criterion for ' . Member::class . '::$id must be an int or its digits; string was given.',
+                $exception->getMessage(),
+            );
+        }
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     private function column(string $property): ColumnMetadata
     {
-        return new EntityMetadataRegistry(new Reflector())->get(Member::class)->column($property);
+        return new EntityMetadataRegistry(
+            new Reflector(),
+            TestContainer::create([]),
+        )->get(Member::class)->column($property);
     }
 }

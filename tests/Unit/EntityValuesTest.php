@@ -18,6 +18,7 @@ use SuperKernel\Orm\Tests\Fixture\Entity\Member;
 use SuperKernel\Orm\Tests\Fixture\Entity\MemberLevel;
 use SuperKernel\Orm\Tests\Fixture\Entity\MemberStatus;
 use SuperKernel\Reflector\Reflector;
+use SuperKernel\Testing\TestContainer;
 
 final class EntityValuesTest extends TestCase
 {
@@ -32,6 +33,7 @@ final class EntityValuesTest extends TestCase
         'tags'      => '{"team": "core"}',
     ];
 
+    /** @throws ReflectionException When the test container cannot be created */
     public function testHydratesAnEntityFromARowWithoutItsConstructor(): void
     {
         $member = EntityValues::hydrate($this->member(), [
@@ -67,6 +69,7 @@ final class EntityValuesTest extends TestCase
         self::assertFalse(new ReflectionProperty(Member::class, 'joinedAt')->isInitialized($member));
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     public function testTellsWhetherARowHoldsEveryMappedColumn(): void
     {
         $metadata = $this->member();
@@ -78,6 +81,7 @@ final class EntityValuesTest extends TestCase
         ]));
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     public function testExtractsColumnValuesWithOrWithoutTheId(): void
     {
         $metadata = $this->member();
@@ -100,12 +104,13 @@ final class EntityValuesTest extends TestCase
             'tags'      => '{"team":"core"}',
         ];
 
-        self::assertSame($values, EntityValues::extract($metadata, $member, false));
+        self::assertSame($values, EntityValues::extract($metadata, $member, false, new DateTimeZone('UTC')));
         self::assertSame([
             'id' => 7,
-        ] + $values, EntityValues::extract($metadata, $member, true));
+        ] + $values, EntityValues::extract($metadata, $member, true, new DateTimeZone('UTC')));
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     public function testExtractionNeedsEveryColumnInitialized(): void
     {
         $member = new Member();
@@ -114,13 +119,14 @@ final class EntityValuesTest extends TestCase
         $this->expectException(EntityMappingException::class);
         $this->expectExceptionMessageIs(Member::class . '::$joinedAt must be initialized before its row is written.');
 
-        EntityValues::extract($this->member(), $member, false);
+        EntityValues::extract($this->member(), $member, false, new DateTimeZone('UTC'));
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     public function testAnIdIsNullUntilItIsSet(): void
     {
         $metadata = $this->member();
-        $notes = new EntityMetadataRegistry(new Reflector())->get(ArchivedNote::class);
+        $notes = new EntityMetadataRegistry(new Reflector(), TestContainer::create([]))->get(ArchivedNote::class);
 
         self::assertNull(EntityValues::identifier($metadata, new Member()));
         self::assertNull(EntityValues::identifier($notes, new ArchivedNote()));
@@ -129,8 +135,9 @@ final class EntityValuesTest extends TestCase
         ], new DateTimeZone('UTC'))));
     }
 
+    /** @throws ReflectionException When the test container cannot be created */
     private function member(): EntityMetadata
     {
-        return new EntityMetadataRegistry(new Reflector())->get(Member::class);
+        return new EntityMetadataRegistry(new Reflector(), TestContainer::create([]))->get(Member::class);
     }
 }
