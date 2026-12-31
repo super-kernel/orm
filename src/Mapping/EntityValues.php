@@ -33,17 +33,36 @@ final class EntityValues
     public static function hydrate(EntityMetadata $metadata, array $row, DateTimeZone $timeZone): object
     {
         $entity = $metadata->class->newInstanceWithoutConstructor();
-
-        foreach ($metadata->columns as $column) {
-            if (array_key_exists($column->column, $row)) {
-                $column->property->setValue(
-                    $entity,
-                    ColumnValues::toProperty($column, $row[$column->column], $timeZone),
-                );
-            }
-        }
+        self::fill($metadata, $entity, $row, $timeZone);
 
         return $entity;
+    }
+
+    /**
+     * Set each property whose column the row holds, except a readonly property that already holds a value, which PHP
+     * does not let change. The entity is an instance of the class that the metadata describes, so reading its
+     * properties cannot fail.
+     *
+     * @param array<string, mixed> $row
+     * @param DateTimeZone         $timeZone The zone in which the row's dates are read
+     *
+     * @throws EntityMappingException When a property cannot hold its column's value
+     *
+     * @noinspection PhpUnhandledExceptionInspection
+     * @noinspection PhpDocMissingThrowsInspection
+     */
+    public static function fill(EntityMetadata $metadata, object $entity, array $row, DateTimeZone $timeZone): void
+    {
+        foreach ($metadata->columns as $column) {
+            $property = $column->property;
+
+            if (
+                array_key_exists($column->column, $row)
+                && !($property->isReadOnly() && $property->isInitialized($entity))
+            ) {
+                $property->setValue($entity, ColumnValues::toProperty($column, $row[$column->column], $timeZone));
+            }
+        }
     }
 
     /**
@@ -62,7 +81,8 @@ final class EntityValues
     /**
      * The entity is an instance of the class that the metadata describes, so reading its properties cannot fail.
      *
-     * @param bool $withId Whether to include the id column
+     * @param bool         $withId   Whether to include the id column
+     * @param DateTimeZone $timeZone The zone of the entity's database, which a column type receives
      *
      * @return array<string, mixed> The entity's column values keyed by column name
      *
@@ -71,7 +91,12 @@ final class EntityValues
      * @noinspection PhpUnhandledExceptionInspection
      * @noinspection PhpDocMissingThrowsInspection
      */
-    public static function extract(EntityMetadata $metadata, object $entity, bool $withId): array
+    public static function extract(
+        EntityMetadata $metadata,
+        object         $entity,
+        bool           $withId,
+        DateTimeZone   $timeZone,
+    ): array
     {
         $values = [];
 
@@ -88,7 +113,11 @@ final class EntityValues
                 ));
             }
 
-            $values[$column->column] = ColumnValues::toDatabase($column, $column->property->getValue($entity));
+            $values[$column->column] = ColumnValues::toDatabase(
+                $column,
+                $column->property->getValue($entity),
+                $timeZone,
+            );
         }
 
         return $values;

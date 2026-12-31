@@ -4,21 +4,18 @@ declare(strict_types=1);
 
 namespace SuperKernel\Orm\Mapping;
 
-use InvalidArgumentException;
+use DateTimeZone;
+use SuperKernel\Mysql\Query\QueryBuilder;
 use SuperKernel\Orm\Constants\ColumnType;
 use SuperKernel\Orm\Exception\EntityMappingException;
+use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
 
-use function array_fill;
 use function array_is_list;
-use function array_key_first;
-use function array_keys;
-use function count;
-use function implode;
 use function is_array;
 use function sprintf;
 
 /**
- * Turns property criteria into the WHERE clause of an entity query: equality, IS NULL, or IN for a list.
+ * Adds property criteria to the query of an entity's table: equality, IS NULL, or IN for a list.
  *
  * @internal
  */
@@ -29,80 +26,81 @@ final class Criteria
      * names no property.
      *
      * @param array<string, mixed> $criteria Values keyed by property name
+     * @param DateTimeZone         $timeZone The zone of the entity's database
      *
-     * @return array{string, list<mixed>} The clause, empty without criteria, and its bindings
-     *
-     * @throws EntityMappingException   When a criterion names an unmapped or a JSON property
-     * @throws InvalidArgumentException When an IN criterion is not a list, or a value does not suit its column
+     * @throws EntityMappingException         When a criterion names an unmapped or a JSON property
+     * @throws InvalidEntityArgumentException When an IN criterion is not a list, or a value does not suit its column
      *
      * @noinspection PhpCastIsUnnecessaryInspection
      */
-    public static function where(EntityMetadata $metadata, array $criteria): array
+    public static function apply(
+        EntityMetadata $metadata,
+        QueryBuilder   $query,
+        array          $criteria,
+        DateTimeZone   $timeZone,
+    ): QueryBuilder
     {
-        $conditions = [];
-        $bindings = [];
-
         foreach ($criteria as $property => $value) {
-            $column = $metadata->column((string) $property);
-
-            if (ColumnType::Json === $column->type) {
-                throw new EntityMappingException(sprintf(
-                    'The JSON column %s cannot be a criterion; select it with SQL instead.',
-                    $column->column,
-                ));
-            }
-
-            $name = Identifier::quote($column->column);
+            $column = self::column($metadata, (string) $property);
+            $name = $column->column;
 
             if (null === $value) {
-                $conditions[] = $name . ' IS NULL';
+                $query = $query->whereNull($name);
 
                 continue;
             }
 
             if (!is_array($value)) {
-                $conditions[] = $name . ' = ?';
-                $bindings[] = ColumnValues::toCriterion($column, $value);
+                $query = $query->where($name, ColumnValues::toCriterion($column, $value, $timeZone));
 
                 continue;
             }
 
             if (!array_is_list($value)) {
-                throw new InvalidArgumentException(sprintf('The IN criterion for %s must be a list.', $property));
+                throw new InvalidEntityArgumentException(sprintf('The IN criterion for %s must be a list.', $property));
             }
 
             // IN never matches NULL, so a null in the list becomes an IS NULL alternative.
             $items = [];
-            $alternatives = [];
+            $null = false;
 
             foreach ($value as $item) {
                 if (null === $item) {
-                    $alternatives[$name . ' IS NULL'] = true;
+                    $null = true;
                 } else {
-                    $items[] = ColumnValues::toCriterion($column, $item);
+                    $items[] = ColumnValues::toCriterion($column, $item, $timeZone);
                 }
             }
 
-            if ([] !== $items) {
-                $alternatives = [
-                    $name . ' IN (' . implode(', ', array_fill(0, count($items), '?')) . ')' => true,
-                ] + $alternatives;
-
-                foreach ($items as $item) {
-                    $bindings[] = $item;
-                }
-            }
-
-            $conditions[] = match (count($alternatives)) {
-                0       => 'FALSE',
-                1       => array_key_first($alternatives),
-                default => '(' . implode(' OR ', array_keys($alternatives)) . ')',
+            $query = match (true) {
+                [] === $items && !$null => $query->whereRaw('FALSE'),
+                [] === $items           => $query->whereNull($name),
+                !$null                  => $query->whereIn($name, $items),
+                default                 => $query->where(
+                    static fn(QueryBuilder $group): QueryBuilder => $group->whereIn($name, $items)->orWhereNull($name),
+                ),
             };
         }
 
-        return [
-            [] === $conditions ? '' : ' WHERE ' . implode(' AND ', $conditions),
-            $bindings,
-        ];
+        return $query;
+    }
+
+    /**
+     * @return ColumnMetadata The column of a property that a query may compare
+     *
+     * @throws EntityMappingException When the property is unmapped or a JSON column
+     */
+    public static function column(EntityMetadata $metadata, string $property): ColumnMetadata
+    {
+        $column = $metadata->column($property);
+
+        if (ColumnType::Json === $column->type) {
+            throw new EntityMappingException(sprintf(
+                'The JSON column %s cannot be a criterion; select it with SQL instead.',
+                $column->column,
+            ));
+        }
+
+        return $column;
     }
 }

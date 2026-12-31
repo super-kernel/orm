@@ -6,7 +6,9 @@
     "require": {
         "php": ">=8.4.27 <8.5",
         "ext-reflection": "*",
+        "psr/container": "^2.0.2",
         "super-kernel/attribute": "self.version",
+        "super-kernel/context": "self.version",
         "super-kernel/contract": "self.version",
         "super-kernel/mysql": "self.version",
         "super-kernel/reflector": "self.version"

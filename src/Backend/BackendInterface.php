@@ -5,15 +5,23 @@ declare(strict_types=1);
 namespace SuperKernel\Orm\Backend;
 
 use DateTimeZone;
+use SuperKernel\Mysql\Query\QueryBuilder;
 use Throwable;
 
 /**
- * Runs the entity manager's statements on the database of a configuration item in the current coroutine.
+ * Builds and runs the entity manager's statements on the database of a configuration item in the current coroutine.
  *
  * @internal MySQL is the only backend, so this seam stays private until a second backend makes it public
  */
 interface BackendInterface
 {
+    /**
+     * @return QueryBuilder A query of the table on the coroutine's database of the item
+     *
+     * @throws Throwable When acquiring the database fails
+     */
+    public function table(?string $connection, string $table): QueryBuilder;
+
     /**
      * @param array<array-key, mixed> $bindings
      *
@@ -24,34 +32,18 @@ interface BackendInterface
     public function select(?string $connection, string $sql, array $bindings = []): array;
 
     /**
-     * @param array<array-key, mixed> $bindings
-     *
-     * @return mixed The first column of the first row, or null without a row
-     *
-     * @throws Throwable When acquiring the database or running the query fails
-     */
-    public function scalar(?string $connection, string $sql, array $bindings = []): mixed;
-
-    /**
-     * @param array<array-key, mixed> $bindings
-     *
-     * @return int The number of rows that the statement changed
-     *
-     * @throws Throwable When acquiring the database or running the statement fails
-     */
-    public function execute(?string $connection, string $sql, array $bindings = []): int;
-
-    /**
-     * @return string The value that the last insert generated, or "0" when it generated none
-     *
-     * @throws Throwable When acquiring the database fails
-     */
-    public function lastInsertId(?string $connection): string;
-
-    /**
      * @return DateTimeZone The zone in which the database exchanges dates
      *
      * @throws Throwable When acquiring the database fails
      */
     public function timeZone(?string $connection): DateTimeZone;
+
+    /**
+     * Run the callback when the transaction level that is active now is rolled back; outside a transaction, never.
+     *
+     * @param callable(): void $callback
+     *
+     * @throws Throwable When acquiring the database fails
+     */
+    public function afterRollBack(?string $connection, callable $callback): void;
 }
