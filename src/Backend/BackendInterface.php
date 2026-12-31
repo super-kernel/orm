@@ -46,4 +46,18 @@ interface BackendInterface
      * @throws Throwable When acquiring the database fails
      */
     public function afterRollBack(?string $connection, callable $callback): void;
+
+    /**
+     * Run the callback in a transaction of the coroutine's database of the item, or in a savepoint when one is active
+     * there: commit when it returns, roll back when it throws, and let its failure pass unchanged.
+     *
+     * @template T
+     *
+     * @param callable(): T $callback
+     *
+     * @return T The callback's result
+     *
+     * @throws Throwable When acquiring the database, the callback, beginning the transaction, or the commit fails
+     */
+    public function transaction(?string $connection, callable $callback): mixed;
 }
