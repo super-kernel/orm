@@ -164,7 +164,7 @@ final class EntityManagerTest extends EntityTestCase
             self::assertSame(MemberStatus::Active, $partial->status);
             $partial->name = 'Ada Lovelace';
             $entities->save($partial);
-            // A partial entity never becomes the entity of its row, so find() reads the row.
+            // A partial entity does not become the entity of its row, so find() reads the row.
             $entities->clear();
             $found = $entities->find(Member::class, $ada->id);
 

@@ -6,10 +6,12 @@ namespace SuperKernel\Orm\Identity;
 
 use DateTimeZone;
 use SuperKernel\Orm\Exception\EntityMappingException;
+use SuperKernel\Orm\Mapping\ColumnMetadata;
 use SuperKernel\Orm\Mapping\ColumnValues;
 use SuperKernel\Orm\Mapping\EntityMetadata;
 use WeakMap;
 
+use function array_all;
 use function array_diff_key;
 use function array_key_exists;
 
@@ -81,6 +83,20 @@ final readonly class Snapshots
         }
 
         $this->snapshots->offsetSet($entity, new Snapshot($read, array_diff_key($snapshot->defaults, $values)));
+    }
+
+    /**
+     * Whether the entity's snapshot holds every column as read or written, so that the entity holds its whole row and
+     * may be the one of that row.
+     */
+    public function covers(EntityMetadata $metadata, object $entity): bool
+    {
+        $read = $this->snapshots[$entity]->read ?? [];
+
+        return array_all(
+            $metadata->columns,
+            static fn(ColumnMetadata $column): bool => array_key_exists($column->column, $read),
+        );
     }
 
     public function get(object $entity): ?Snapshot
