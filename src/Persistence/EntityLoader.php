@@ -34,7 +34,8 @@ final readonly class EntityLoader
     }
 
     /**
-     * A row without all of the entity's columns gives an entity of its own, which never becomes the one of its row.
+     * A row without all of the entity's columns gives an entity of its own, which becomes the one of its row only once
+     * a write or refresh() gives it every column.
      *
      * @param list<array<string, mixed>> $rows
      * @param DateTimeZone               $timeZone The zone in which the rows' dates are read

@@ -404,6 +404,9 @@ final readonly class EntityManager
      * every column of an entity that was neither, such as one created with new or unserialized. When another column
      * changes, the UpdatedAt column is set unless it changed too. When nothing changed, no statement runs.
      *
+     * The entity becomes the coroutine's entity of its row once it holds every column as read or written; one that
+     * query() read without all its columns stays apart until its writes cover every column that it did not read.
+     *
      * A loaded BelongsTo writes no column: when the update changes its foreign key and the relation no longer matches,
      * the relation becomes uninitialized; when the key stays unchanged, such a relation is refused before any
      * statement.
@@ -422,7 +425,8 @@ final readonly class EntityManager
      * Update the entity when it was read or written and has an id; otherwise insert it when its generated id is null or
      * not initialized, and update every column when that id holds a value.
      *
-     * A loaded BelongsTo is kept true to its foreign key as update() says.
+     * The entity becomes the coroutine's entity of its row, and a loaded BelongsTo is kept true to its foreign key, as
+     * update() says.
      *
      * @throws EntityMappingException         When the class is not a valid entity, it was neither read nor written and
      *                                        its id is not generated, or a property is not initialized

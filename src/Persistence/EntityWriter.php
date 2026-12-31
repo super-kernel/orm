@@ -21,9 +21,10 @@ use function array_key_exists;
 use function sprintf;
 
 /**
- * Writes an entity's row at once, keeps its snapshot, and makes it the coroutine's entity of that row. A relation
- * writes no column: a write that changes a foreign key leaves a loaded BelongsTo that the key no longer names
- * uninitialized, and a write that leaves the key unchanged refuses such a relation.
+ * Writes an entity's row at once, keeps its snapshot, and makes it the coroutine's entity of that row once it holds
+ * every column as read or written. A relation writes no column: a write that changes a foreign key leaves a loaded
+ * BelongsTo that the key no longer names uninitialized, and a write that leaves the key unchanged refuses such a
+ * relation.
  *
  * @internal
  */
@@ -129,7 +130,8 @@ final readonly class EntityWriter
             $timeZone,
         ));
 
-        if (null === $key) {
+        // An entity that does not hold its whole row, as one read without all its columns, stays apart from it.
+        if (null === $key || !$this->snapshots->covers($metadata, $entity)) {
             $map->track($entity);
         } else {
             $map->put($class, $key, $entity);
@@ -206,7 +208,8 @@ final readonly class EntityWriter
         $map = $this->maps->of($connection);
         $key = IdentityKey::of($criterion);
 
-        if (null === $key) {
+        // An entity that does not hold its whole row, as one read without all its columns, stays apart from it.
+        if (null === $key || !$this->snapshots->covers($metadata, $entity)) {
             $map->track($entity);
         } else {
             $map->put($class, $key, $entity);
