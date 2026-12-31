@@ -13,6 +13,7 @@ use SuperKernel\Orm\Exception\EntityMappingException;
 use SuperKernel\Orm\Exception\EntityNotFoundException;
 use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
 use SuperKernel\Orm\Exception\InvalidEntityQueryException;
+use SuperKernel\Orm\Identity\Changes;
 use SuperKernel\Orm\Identity\IdentityKey;
 use SuperKernel\Orm\Identity\IdentityMaps;
 use SuperKernel\Orm\Identity\Snapshots;
@@ -48,6 +49,9 @@ use function strtoupper;
  *
  * Relations load eagerly, when an entity query's with() or load() asks for them: until then a relation property is
  * uninitialized, and no property access runs a statement. A relation writes no column; its foreign key property does.
+ *
+ * An entity that extends Model reaches these operations through static methods of its class and methods of its own,
+ * which call this entity manager, so both ways share its entities, snapshots, relations, and exceptions.
  *
  * Dates are read in the zone of the entity's Database. A JSON column maps to an array, so an empty JSON object, or one
  * whose keys are consecutive integers from 0, reads as a list, and an integer beyond PHP's range is refused.
@@ -251,6 +255,29 @@ final readonly class EntityManager
             $criteria,
             $this->backend->timeZone($metadata->connection),
         )->count();
+    }
+
+    /**
+     * Run the callback in a transaction of the class's configuration item, on the coroutine's database of that item,
+     * or in a savepoint when a transaction is active there: commit when it returns, roll back when it throws, and let
+     * its failure pass unchanged. Entity operations of the item inside the callback take part in it, and a rollback
+     * forgets the entities that they read or wrote, as every rollback does.
+     *
+     * @template R
+     *
+     * @param class-string  $class
+     * @param callable(): R $callback
+     *
+     * @return R The callback's result
+     *
+     * @throws EntityMappingException When the class is not a valid entity, before any transaction begins
+     * @throws Throwable              When acquiring the database, the callback, beginning the transaction, or the
+     *                                commit fails, each passing unchanged, such as super-kernel/mysql's
+     *                                LogicException for a callback that ends a transaction it did not begin
+     */
+    public function transaction(string $class, callable $callback): mixed
+    {
+        return $this->backend->transaction($this->metadata->get($class)->connection, $callback);
     }
 
     /**
@@ -511,6 +538,27 @@ final readonly class EntityManager
         }
 
         $this->backend->afterRollBack($connection, $map->onRollBack);
+    }
+
+    /**
+     * Tell whether the entity holds values that its row does not: a column that changed since the entity was read or
+     * written, as update() and save() would write it, every column that it read after a rollback undid its reads or
+     * writes, and any entity that was neither read nor written, such as one created with new or whose row it deleted.
+     * No statement runs.
+     *
+     * @return bool Whether the entity differs from its row as it was last read or written
+     *
+     * @throws EntityMappingException When the class is not a valid entity, a property that was read is no longer
+     *                                initialized, or a value cannot be written
+     * @throws Throwable              When acquiring the database fails
+     */
+    public function isDirty(object $entity): bool
+    {
+        $metadata = $this->metadata->get($entity::class);
+        $snapshot = $this->snapshots->get($entity);
+
+        return null === $snapshot
+            || [] !== Changes::of($metadata, $entity, $snapshot, $this->backend->timeZone($metadata->connection));
     }
 
     /**
