@@ -49,6 +49,12 @@ final class EntityMetadataRegistry
      */
     private const string NAME = '[A-Za-z0-9_$\x{80}-\x{10FFFF}]+';
 
+    /** A table name, optionally after its schema and a dot */
+    private const string QUALIFIED_NAME_PATTERN = '/^(?:' . self::NAME . '\.)?' . self::NAME . '\z/u';
+
+    /** One name without a schema, as a column takes */
+    private const string NAME_PATTERN = '/^' . self::NAME . '\z/u';
+
     /** @var array<class-string, EntityMetadata> */
     private array $metadata = [];
 
@@ -207,7 +213,7 @@ final class EntityMetadataRegistry
 
         $table = $tables[0]->newInstance();
 
-        if (1 !== preg_match('/^(?:' . self::NAME . '\.)?' . self::NAME . '\z/u', $table->name)) {
+        if (1 !== preg_match(self::QUALIFIED_NAME_PATTERN, $table->name)) {
             throw new EntityMappingException(sprintf(
                 '%s maps the table "%s", which is no plain name: use letters, digits, _, and $, with the schema'
                 . ' before a dot if needed.',
@@ -430,7 +436,7 @@ final class EntityMetadataRegistry
 
         $name = $attribute->name ?? $property->getName();
 
-        if (1 !== preg_match('/^' . self::NAME . '\z/u', $name)) {
+        if (1 !== preg_match(self::NAME_PATTERN, $name)) {
             throw new EntityMappingException(sprintf(
                 '%s maps the column "%s", which is no plain name: use letters, digits, _, and $.',
                 $location,
