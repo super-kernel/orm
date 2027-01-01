@@ -12,22 +12,23 @@
 composer require super-kernel/orm
 ```
 
-本包运行在 [`super-kernel/mysql`](https://github.com/super-kernel/mysql) 之上：它使用其配置条目、连接池和事务，因此需要该包所需的 `pdo_mysql` 扩展、`>=6.2.3 <6.3` 的 Swoole 扩展以及 MySQL 8.0.19 或更高版本的服务器。MySQL 是它唯一支持的数据库。它需要 SKERNEL 构建项目。
+本包运行在 [`super-kernel/mysql`](https://github.com/super-kernel/mysql) 之上：它使用其配置条目、连接池和事务，因此需要该包所需的 `pdo_mysql` 扩展、`>=6.2.3 <6.3` 的 Swoole 扩展以及 MySQL 8.0.19 或更高版本的服务器。MySQL 是它唯一支持的数据库。它需要 SKERNEL 构建项目。它的实体事件需要应用容器中有一个 PSR-14 事件调度器，例如 [`super-kernel/event-dispatcher`](https://github.com/super-kernel/event-dispatcher)。
 
 ## 提供的能力
 
-- `EntityManager`：查找、计数、保存、删除、刷新和分离由 `Table`、`Column` 和 `Id` 注解映射的对象，并把任意 SQL 的结果行转换为这类对象；每个协程中每一行只对应一个对象，更新只写入发生变化的列。
+- `EntityManager`：查找、计数、保存、删除、刷新和分离由 `Table`、`Column` 和 `Id` 注解映射的对象，并把任意 SQL 的结果行转换为这类对象；每个协程中每一行只对应一个对象，更新只写入发生变化的列；实体可属于 `Table(connection:)` 选择的任意配置条目，使用协程中该条目的数据库，因此处于它的事务中。
 - `Model`：Active Record 基类。继承它的实体可以读写自身，如 `User::find(1)` 和 `$user->save()`，并通过同一个 `EntityManager` 完成，因此两种方式共享实体、变更跟踪、关联和事务。
 - 按属性名筛选、排序、加锁和分页的实体查询与仓储，条件值按列校验，使 MySQL 在比较之前从不转换值。
 - 作为列的类型化属性：`int`、`float`、`string`、`bool`、对应 JSON 的 `array`、按条目时区处理的 `DateTimeImmutable`、回退枚举，以及通过你自己的列类型类支持的任何其他类型；`CreatedAt` 和 `UpdatedAt` 时间戳；以及由 MySQL 通过 AUTO_INCREMENT 生成或由应用指定的主键。
 - `BelongsTo`、`HasOne` 和 `HasMany` 关联，由 `with()` 或 `load()` 预先加载，每个关联一条语句，包括嵌套路径和约束，因此任何属性访问都不会执行语句。
-- 任意配置条目的实体，用 `Table(connection:)` 选择条目，使用协程中该条目的数据库，因此处于它的事务中；映射错误在首次使用类时以同一种异常抛出。
+- 应用拥有事件调度器时，每次插入、更新和删除前后的 PSR-14 事件：语句之前的 `EntityInserting`、`EntityUpdating` 和 `EntityDeleting`，监听器可以否决它们；写入提交之后的 `EntityInserted`、`EntityUpdated` 和 `EntityDeleted`，回滚之后从不派发。
 
 它不提供：
 
 - MySQL 以外的数据库，或数据库结构迁移（由 [`super-kernel/mysql-migration`](https://github.com/super-kernel/mysql-migration) 提供）；
 - 延迟加载、多对多关联、随所属实体一起保存关联实体、复合主键或实体之间的继承；
-- 通过实体查询更新或删除多行，或推迟写入的工作单元：每次写入都立即执行。
+- 通过实体查询更新或删除多行，或推迟写入的工作单元：每次写入都立即执行；
+- 实体方法中的钩子或在类上注册的观察者：实体事件交给 PSR-14 监听器，例如 [`super-kernel/event-dispatcher`](https://github.com/super-kernel/event-dispatcher) 通过 `#[Listener]` 找到的监听器。
 
 ## 快速开始
 
@@ -138,7 +139,7 @@ php bin/notes.php
 
 | 名称 | 类别 | 用途 |
 | --- | --- | --- |
-| `SuperKernel\Orm\EntityManager` | 类 | 为实体提供 `find()`、`findOrFail()`、`findOneBy()`、`findBy()`、`count()`、`query()`、`from()`、`repository()`、`save()`、`insert()`、`update()`、`delete()`、`refresh()`、`isDirty()`、`detach()`、`clear()` 和 `transaction()`，并为其关联提供 `load()` 和 `isLoaded()`。 |
+| `SuperKernel\Orm\EntityManager` | 类 | 为实体提供 `find()`、`findOrFail()`、`findOneBy()`、`findBy()`、`count()`、`query()`、`from()`、`repository()`、`save()`、`insert()`、`update()`、`delete()`、`refresh()`、`isDirty()`、`detach()`、`clear()` 和 `transaction()`，为其关联提供 `load()` 和 `isLoaded()`，并为其事件提供 `withoutEvents()`。 |
 | `SuperKernel\Orm\Model` | 类 | 能读写自身的实体的基类：静态方法 `find()`、`findOrFail()`、`findOneBy()`、`findBy()`、`count()`、返回实体查询的 `query()` 和 `transaction()`，以及实体上的 `save()`、`insert()`、`update()`、`delete()`、`refresh()`、`detach()`、`isDirty()`、`load()` 和 `isLoaded()`。 |
 | `SuperKernel\Orm\EntityQuery` | 类 | 由 `from()` 开始的单个实体类的不可变查询：按属性名的 `where()` 及其变体、`orderBy()`、`limit()`、`offset()`、加锁、用于关联的 `with()`、`get()`、`first()`、`firstOrFail()`、`count()`、`exists()` 和 `paginate()`。 |
 | `SuperKernel\Orm\Repository` | 类 | 由 `repository()` 得到的单个实体类的读取操作：`find()`、`findOrFail()`、`findOneBy()`、`findBy()`、`count()` 和 `query()`。 |
@@ -152,6 +153,15 @@ php bin/notes.php
 | `SuperKernel\Orm\Attribute\CreatedAt` | 注解 | 标记日期列，`insert()` 在它没有日期时设置它。 |
 | `SuperKernel\Orm\Attribute\UpdatedAt` | 注解 | 标记日期列，`insert()` 在它没有日期时设置它，每次写入其他列的更新也会设置它。 |
 | `SuperKernel\Orm\Contract\ColumnTypeInterface` | 接口 | 用 `toProperty()`、`toDatabase()` 和 `toCriterion()` 转换列的值，每个方法都会得到带有 `property`、`column` 和 `timeZone` 的 `SuperKernel\Orm\ColumnContext`。 |
+| `SuperKernel\Orm\Event\EntityInserting` | 事件 | 在插入检查并写入实体之前派发；监听器仍可设置属性，或用 `veto()` 否决插入。 |
+| `SuperKernel\Orm\Event\EntityInserted` | 事件 | 插入的行提交后派发；实体已持有其主键。 |
+| `SuperKernel\Orm\Event\EntityUpdating` | 事件 | 在更新语句之前派发，带有更新找到的待写入属性 `changedProperties`；监听器可以修改更多属性，它们也会被写入，或用 `veto()` 否决更新。 |
+| `SuperKernel\Orm\Event\EntityUpdated` | 事件 | 更新的行提交后派发，带有更新写入的属性 `changedProperties`。 |
+| `SuperKernel\Orm\Event\EntityDeleting` | 事件 | 在删除语句之前派发；监听器可以用 `veto()` 否决删除。 |
+| `SuperKernel\Orm\Event\EntityDeleted` | 事件 | 删除的行提交后派发。 |
+| `SuperKernel\Orm\Event\EntityEvent` | 事件 | 六个事件的基类，持有 `entity`；它的监听器会收到全部六个事件。 |
+| `SuperKernel\Orm\Event\VetoableEntityEvent` | 事件 | 三个语句前事件的基类：`veto(string $reason)`、`vetoReason()` 以及 PSR-14 的 `isPropagationStopped()`。 |
+| `SuperKernel\Orm\Exception\OperationVetoedException` | 异常 | 报告在语句之前被监听器否决的插入、更新或删除，带有被否决的 `event`；它继承 PHP 的 `RuntimeException`。 |
 | `SuperKernel\Orm\Exception\EntityNotFoundException` | 异常 | 报告 `findOrFail()`、`firstOrFail()` 或 `refresh()` 没有找到行。 |
 | `SuperKernel\Orm\Exception\EntityMappingException` | 异常 | 报告无效的映射，或列无法容纳的值。 |
 | `SuperKernel\Orm\Exception\InvalidEntityArgumentException` | 异常 | 报告被拒绝的参数，例如与列不相符的条件值；它继承 PHP 的 `InvalidArgumentException`。 |
@@ -171,11 +181,12 @@ php bin/notes.php
 - 失败的语句会原样抛出 [`super-kernel/mysql`](https://github.com/super-kernel/mysql) 的异常：带有 `sqlState` 和 `driverCode` 的 `SuperKernel\Mysql\Exception\MysqlQueryException`，因此针对死锁的重试捕获的类型与使用 SQL 时相同。本包抛出的其他每个异常都实现 `OrmExceptionInterface`，实体查询拒绝参数或无法写出时也是如此，它会在执行任何语句之前报告；列类型、条件回调或关联约束抛出的异常原样传出。
 - 实体操作使用协程中其条目的数据库，因此与它共享事务，并且只能在协程中运行。与其他每个实体操作一样，数据库自身的拒绝原样传出：在协程之外是 [`super-kernel/mysql`](https://github.com/super-kernel/mysql) 拒绝借出数据库时使用的 `SuperKernel\Pool\Exception\PoolException`，在另一个协程中或在其协程结束后使用数据库时是它的 `LogicException`。实体查询在 `from()` 构建它时取得数据库，因此请在执行它的协程中构建它。
 - 继承 `Model` 的实体与其他实体的映射方式相同，它的每个方法都以自身的类调用 `EntityManager` 中用途相同的方法，因此在一个协程中 `User::find(1) === $entities->find(User::class, 1)`。`Model` 不保存任何状态：每次调用都从 `SuperKernel\Context\ApplicationContext` 此刻持有的容器中取得 `EntityManager`，因此调用 `ApplicationContext::setContainer()` 的测试从下一次调用起就会选用它自己的容器。容器存在之前，调用会原样抛出 `ApplicationContext` 自身的异常，例如在未构建的项目中抛出 `SuperKernel\Context\Exception\ContainerInitializationException`。它的方法都是 final 的，因此实体不能覆盖这些方法，也不能声明同名方法。
+- 当创建 `EntityManager` 的容器提供 `Psr\EventDispatcher\EventDispatcherInterface` 时（[`super-kernel/event-dispatcher`](https://github.com/super-kernel/event-dispatcher) 即提供它），`insert()`、`update()`、`delete()` 和 `save()` 会派发实体事件，`EntityManager` 调用与 `Model` 调用都是如此；没有它时不派发任何事件。`EntityInserting` 在插入检查实体或设置时间戳之前派发，`EntityUpdating` 在更新找到待写入的列之后、设置 `UpdatedAt` 之前派发，`EntityDeleting` 在删除之前派发，因此语句按监听器留下的样子写入实体；不写入任何内容的更新不派发事件。语句之前监听器的异常原样传出，而 `$event->veto('Notes are read-only.')` 会让操作改为抛出 `OperationVetoedException`：`The insert of Src\Entity\Note was vetoed: Notes are read-only.` `EntityInserted`、`EntityUpdated` 和 `EntityDeleted` 在条目事务的最外层提交之后派发，事务之外则立即派发，回滚之后（包括回滚到保存点）从不派发；此时失败的监听器会在写入生效之后抛出 `committed` 为 true 的 `SuperKernel\Mysql\Exception\TransactionCallbackException`。`$entities->withoutEvents(fn () => ...)` 在其协程中关闭回调所执行写入的事件，包括它们稍后提交时的事件，并在回调返回或抛出时重新打开；回调启动的协程派发它自己的事件。
 - 映射在类首次使用时从类中读取，因此实体类无需构建。`EntityManager` 通过构建元数据被发现：安装本包后请再次运行 `skernel build`，或使用会先进行构建的 `skernel run` 启动。
 
 ## 文档
 
-开发者文档介绍了实体映射、实体查询与仓储、关联与预先加载、标识映射与变更跟踪、列类型与时间戳、条件与转换、事务、错误消息以及不要这样做的事项：[SuperKernel ORM](https://github.com/super-kernel/.github/blob/main/docs/zh-CN/components/orm.md)。
+开发者文档介绍了实体映射、实体查询与仓储、关联与预先加载、标识映射与变更跟踪、列类型与时间戳、条件与转换、事务、实体事件、错误消息以及不要这样做的事项：[SuperKernel ORM](https://github.com/super-kernel/.github/blob/main/docs/zh-CN/components/orm.md)。
 
 ## 许可证
 

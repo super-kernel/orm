@@ -7,11 +7,15 @@
         "php": ">=8.4.27 <8.5",
         "ext-reflection": "*",
         "psr/container": "^2.0.2",
+        "psr/event-dispatcher": "^1.0",
         "super-kernel/attribute": "self.version",
         "super-kernel/context": "self.version",
         "super-kernel/contract": "self.version",
         "super-kernel/mysql": "self.version",
         "super-kernel/reflector": "self.version"
+    },
+    "suggest": {
+        "super-kernel/event-dispatcher": "Dispatches the entity events of inserts, updates, and deletes to listeners."
     },
     "require-dev": {
         "ext-swoole": ">=6.2.3 <6.3",

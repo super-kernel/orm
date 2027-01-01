@@ -48,6 +48,17 @@ interface BackendInterface
     public function afterRollBack(?string $connection, callable $callback): void;
 
     /**
+     * Run the callback after the outermost commit of the transaction that is active now, never when its level is
+     * rolled back, and at once outside a transaction.
+     *
+     * @param callable(): void $callback
+     *
+     * @throws Throwable When acquiring the database fails, or the callback fails outside a transaction, after the
+     *                   statements before it committed
+     */
+    public function afterCommit(?string $connection, callable $callback): void;
+
+    /**
      * Run the callback in a transaction of the coroutine's database of the item, or in a savepoint when one is active
      * there: commit when it returns, roll back when it throws, and let its failure pass unchanged.
      *

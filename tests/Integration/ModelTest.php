@@ -9,17 +9,27 @@ use LogicException;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Psr\Container\ContainerInterface;
+use Psr\EventDispatcher\EventDispatcherInterface;
 use RuntimeException;
 use SuperKernel\Context\ApplicationContext;
 use SuperKernel\Mysql\Factory\MysqlFactory;
 use SuperKernel\Orm\Backend\MysqlBackend;
 use SuperKernel\Orm\EntityManager;
 use SuperKernel\Orm\EntityQuery;
+use SuperKernel\Orm\Event\EntityDeleted;
+use SuperKernel\Orm\Event\EntityDeleting;
+use SuperKernel\Orm\Event\EntityInserted;
+use SuperKernel\Orm\Event\EntityInserting;
+use SuperKernel\Orm\Event\EntityUpdated;
+use SuperKernel\Orm\Event\EntityUpdating;
+use SuperKernel\Orm\Event\VetoableEntityEvent;
 use SuperKernel\Orm\Exception\EntityMappingException;
 use SuperKernel\Orm\Exception\EntityNotFoundException;
+use SuperKernel\Orm\Exception\OperationVetoedException;
 use SuperKernel\Orm\Tests\Fixture\ActiveRecord\Novel;
 use SuperKernel\Orm\Tests\Fixture\ActiveRecord\Preference;
 use SuperKernel\Orm\Tests\Fixture\ActiveRecord\Writer;
+use SuperKernel\Orm\Tests\Fixture\Event\RecordingDispatcher;
 use SuperKernel\Orm\Tests\Support\EntityTestCase;
 use SuperKernel\Reflector\Reflector;
 use SuperKernel\Testing\TestContainer;
@@ -349,20 +359,72 @@ final class ModelTest extends EntityTestCase
         });
     }
 
+    /** @throws Throwable When a statement or the pool fails */
+    public function testModelCallsDispatchTheEventsOfTheEntityManager(): void
+    {
+        $events = new RecordingDispatcher();
+
+        $this->withModels(static function (EntityManager $entities, MysqlFactory $mysql) use ($events): void {
+            $ada = new Writer();
+            $ada->name = 'Ada';
+            $ada->save();
+            $ada->name = 'Ada Lovelace';
+            $ada->update();
+            $ada->delete();
+            $grace = new Writer();
+            $grace->name = 'Grace';
+            $entities->insert($grace);
+
+            self::assertSame([
+                EntityInserting::class,
+                EntityInserted::class,
+                EntityUpdating::class,
+                EntityUpdated::class,
+                EntityDeleting::class,
+                EntityDeleted::class,
+                EntityInserting::class,
+                EntityInserted::class,
+            ], array_map(static fn(object $event): string => $event::class, $events->events));
+
+            $events->listeners[] = static function (object $event): void {
+                if ($event instanceof VetoableEntityEvent) {
+                    $event->veto('Writers are read-only.');
+                }
+            };
+            $grace->name = 'Grace Hopper';
+
+            try {
+                $grace->save();
+                self::fail('A vetoed save must raise.');
+            } catch (OperationVetoedException $exception) {
+                self::assertSame(
+                    'The update of ' . Writer::class . ' was vetoed: Writers are read-only.',
+                    $exception->getMessage(),
+                );
+            }
+
+            self::assertTrue($grace->isDirty());
+            self::assertSame('Grace', $mysql->get()->selectOne('SELECT name FROM authors WHERE id = ?', [
+                $grace->id,
+            ])['name'] ?? null);
+        }, $events);
+    }
+
     /**
-     * Run the test in a coroutine against fresh tables, with an application container that serves its entity manager.
+     * Run the test in a coroutine against fresh tables, with an application container that serves its entity manager,
+     * and with the event dispatcher when one is given.
      *
      * @param Closure(EntityManager, MysqlFactory): void $test
      *
      * @throws Throwable When the test or closing the pool fails
      */
-    private function withModels(Closure $test): void
+    private function withModels(Closure $test, ?EventDispatcherInterface $events = null): void
     {
         $this->withEntities(static function (EntityManager $entities, MysqlFactory $mysql) use ($test): void {
             ApplicationContext::setContainer(TestContainer::create([], [
                 EntityManager::class => $entities,
             ]));
             $test($entities, $mysql);
-        });
+        }, events: $events);
     }
 }

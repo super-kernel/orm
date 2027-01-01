@@ -5,8 +5,15 @@ declare(strict_types=1);
 namespace SuperKernel\Orm\Persistence;
 
 use SuperKernel\Orm\Backend\BackendInterface;
+use SuperKernel\Orm\Event\EntityDeleted;
+use SuperKernel\Orm\Event\EntityDeleting;
+use SuperKernel\Orm\Event\EntityInserted;
+use SuperKernel\Orm\Event\EntityInserting;
+use SuperKernel\Orm\Event\EntityUpdated;
+use SuperKernel\Orm\Event\EntityUpdating;
 use SuperKernel\Orm\Exception\EntityMappingException;
 use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
+use SuperKernel\Orm\Exception\OperationVetoedException;
 use SuperKernel\Orm\Identity\Changes;
 use SuperKernel\Orm\Identity\IdentityKey;
 use SuperKernel\Orm\Identity\IdentityMaps;
@@ -24,7 +31,8 @@ use function sprintf;
  * Writes an entity's row at once, keeps its snapshot, and makes it the coroutine's entity of that row once it holds
  * every column as read or written. A relation writes no column: a write that changes a foreign key leaves a loaded
  * BelongsTo that the key no longer names uninitialized, and a write that leaves the key unchanged refuses such a
- * relation.
+ * relation. Each write dispatches its entity events: the vetoable one before it checks and writes the entity, and the
+ * other once its statement is committed.
  *
  * @internal
  */
@@ -35,6 +43,7 @@ final readonly class EntityWriter
         private Snapshots        $snapshots,
         private IdentityMaps     $maps,
         private LoadedRelations  $relations,
+        private LifecycleEvents  $events,
     )
     {
     }
@@ -44,16 +53,21 @@ final readonly class EntityWriter
      * generated id is null or not initialized, MySQL generates it with AUTO_INCREMENT and the entity receives it. The
      * entity is an instance of the class that the metadata describes, so reading its properties cannot fail.
      *
+     * EntityInserting is dispatched first, so that the insert checks and writes the entity as its listeners left it,
+     * and EntityInserted once the row is committed.
+     *
+     * @throws OperationVetoedException       When a listener vetoed the insert
      * @throws EntityMappingException         When a property is not initialized, a readonly generated id is already
      *                                        set, or MySQL generated no AUTO_INCREMENT value for a generated id, after
      *                                        the row is inserted
      * @throws InvalidEntityArgumentException When a column type refuses a foreign key
-     * @throws Throwable                      When acquiring the database or running the statement fails
+     * @throws Throwable                      When a listener, acquiring the database, or running the statement fails
      *
      * @noinspection PhpUnhandledExceptionInspection
      */
     public function insert(EntityMetadata $metadata, object $entity): void
     {
+        $this->events->before(new EntityInserting($entity), 'insert');
         $class = $metadata->class->getName();
         $property = $metadata->id->property;
         $generate = $metadata->generated && null === EntityValues::identifier($metadata, $entity);
@@ -139,6 +153,7 @@ final readonly class EntityWriter
 
         $this->backend->afterRollBack($connection, $map->onRollBack);
         $this->relations->unload($entity, $stale);
+        $this->events->after($connection, new EntityInserted($entity));
     }
 
     /**
@@ -146,11 +161,16 @@ final readonly class EntityWriter
      * column of an entity without a snapshot. When another column changes, the UpdatedAt column is set unless it
      * changed too. Nothing changed, no statement runs.
      *
+     * Once the update found columns to write, EntityUpdating is dispatched, and the columns are found again when it
+     * was, so that the update writes the entity as its listeners left it; EntityUpdated follows once the row is
+     * committed. An update that writes nothing dispatches neither.
+     *
+     * @throws OperationVetoedException       When a listener vetoed the update
      * @throws EntityMappingException         When the entity has no id, or a property that must be written is not
      *                                        initialized
      * @throws InvalidEntityArgumentException When a loaded BelongsTo holds what its unchanged foreign key does not
      *                                        name, or a column type refuses a foreign key
-     * @throws Throwable                      When acquiring the database or running the statement fails
+     * @throws Throwable                      When a listener, acquiring the database, or running the statement fails
      *
      * @noinspection PhpUnhandledExceptionInspection
      */
@@ -167,6 +187,19 @@ final readonly class EntityWriter
         $values = null === $snapshot
             ? EntityValues::extract($metadata, $entity, false, $timeZone)
             : Changes::of($metadata, $entity, $snapshot, $timeZone);
+
+        if (
+            [] !== $values
+            && $this->events->before(
+                new EntityUpdating($entity, EntityValues::properties($metadata, $values)),
+                'update',
+            )
+        ) {
+            $values = null === $snapshot
+                ? EntityValues::extract($metadata, $entity, false, $timeZone)
+                : Changes::of($metadata, $entity, $snapshot, $timeZone);
+        }
+
         $stale = $this->relations->stale($metadata, $entity);
 
         foreach ($stale as $relation) {
@@ -217,13 +250,16 @@ final readonly class EntityWriter
 
         $this->backend->afterRollBack($connection, $map->onRollBack);
         $this->relations->unload($entity, $stale);
+        $this->events->after($connection, new EntityUpdated($entity, EntityValues::properties($metadata, $values)));
     }
 
     /**
-     * Delete the entity's row, found by its id, and forget the entity.
+     * Delete the entity's row, found by its id, and forget the entity. EntityDeleting is dispatched before the
+     * statement, and EntityDeleted once the delete is committed.
      *
-     * @throws EntityMappingException When the entity has no id
-     * @throws Throwable              When acquiring the database or running the statement fails
+     * @throws OperationVetoedException When a listener vetoed the delete
+     * @throws EntityMappingException   When the entity has no id
+     * @throws Throwable                When a listener, acquiring the database, or running the statement fails
      */
     public function delete(EntityMetadata $metadata, object $entity): void
     {
@@ -231,6 +267,7 @@ final readonly class EntityWriter
             'The %s to delete has no id.',
             $metadata->class->getName(),
         ));
+        $this->events->before(new EntityDeleting($entity), 'delete');
         $connection = $metadata->connection;
         $criterion = ColumnValues::toCriterion($metadata->id, $id, $this->backend->timeZone($connection));
         $this->backend->table($connection, $metadata->table)->where($metadata->id->column, $criterion)->delete();
@@ -243,5 +280,6 @@ final readonly class EntityWriter
         }
 
         $this->snapshots->forget($entity);
+        $this->events->after($connection, new EntityDeleted($entity));
     }
 }

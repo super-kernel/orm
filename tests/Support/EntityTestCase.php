@@ -6,6 +6,7 @@ namespace SuperKernel\Orm\Tests\Support;
 
 use Closure;
 use Psr\Container\ContainerInterface;
+use Psr\EventDispatcher\EventDispatcherInterface;
 use SuperKernel\Mysql\Config\MysqlConfig;
 use SuperKernel\Mysql\Config\MysqlOptionLoader;
 use SuperKernel\Mysql\Database;
@@ -22,13 +23,18 @@ use Throwable;
 abstract class EntityTestCase extends CoroutineTestCase
 {
     /**
-     * Run the test in a coroutine against fresh tables, with the default item and an archive item.
+     * Run the test in a coroutine against fresh tables, with the default item and an archive item, and with the event
+     * dispatcher when one is given.
      *
      * @param Closure(EntityManager, MysqlFactory, ContainerInterface): void $test
      *
      * @throws Throwable When the test or closing the pool fails
      */
-    protected function withEntities(Closure $test, ?MysqlConfig $primary = null): void
+    protected function withEntities(
+        Closure                   $test,
+        ?MysqlConfig              $primary = null,
+        ?EventDispatcherInterface $events = null,
+    ): void
     {
         $registry = new ConfigurationRegistry([
             'primary' => $primary ?? MysqlServer::config(),
@@ -37,7 +43,7 @@ abstract class EntityTestCase extends CoroutineTestCase
         $pool = new MysqlPool();
         $mysql = new MysqlFactory($pool, new MysqlOptionLoader($registry));
         $container = TestContainer::create([]);
-        $entities = new EntityManager(new MysqlBackend($mysql), new Reflector(), $container);
+        $entities = new EntityManager(new MysqlBackend($mysql), new Reflector(), $container, $events);
 
         $this->runCoroutine(static function () use ($test, $pool, $mysql, $entities, $container): void {
             try {

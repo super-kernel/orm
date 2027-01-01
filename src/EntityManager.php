@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SuperKernel\Orm;
 
 use Psr\Container\ContainerInterface;
+use Psr\EventDispatcher\EventDispatcherInterface;
 use SuperKernel\Attribute\Provider;
 use SuperKernel\Contract\ReflectorInterface;
 use SuperKernel\Mysql\Exception\MysqlQueryException;
@@ -13,6 +14,7 @@ use SuperKernel\Orm\Exception\EntityMappingException;
 use SuperKernel\Orm\Exception\EntityNotFoundException;
 use SuperKernel\Orm\Exception\InvalidEntityArgumentException;
 use SuperKernel\Orm\Exception\InvalidEntityQueryException;
+use SuperKernel\Orm\Exception\OperationVetoedException;
 use SuperKernel\Orm\Identity\Changes;
 use SuperKernel\Orm\Identity\IdentityKey;
 use SuperKernel\Orm\Identity\IdentityMaps;
@@ -23,6 +25,7 @@ use SuperKernel\Orm\Mapping\EntityMetadataRegistry;
 use SuperKernel\Orm\Mapping\EntityValues;
 use SuperKernel\Orm\Persistence\EntityLoader;
 use SuperKernel\Orm\Persistence\EntityWriter;
+use SuperKernel\Orm\Persistence\LifecycleEvents;
 use SuperKernel\Orm\Relation\LoadedRelations;
 use SuperKernel\Orm\Relation\RelationLoader;
 use Throwable;
@@ -51,7 +54,13 @@ use function strtoupper;
  * uninitialized, and no property access runs a statement. A relation writes no column; its foreign key property does.
  *
  * An entity that extends Model reaches these operations through static methods of its class and methods of its own,
- * which call this entity manager, so both ways share its entities, snapshots, relations, and exceptions.
+ * which call this entity manager, so both ways share its entities, snapshots, relations, events, and exceptions.
+ *
+ * When the container that creates the entity manager provides a PSR-14 Psr\EventDispatcher\EventDispatcherInterface,
+ * as super-kernel/event-dispatcher does, inserts, updates, and deletes dispatch the events of SuperKernel\Orm\Event:
+ * EntityInserting, EntityUpdating, and EntityDeleting before the statement, which a listener may veto, and
+ * EntityInserted, EntityUpdated, and EntityDeleted once it is committed, never after a rollback. Without one they
+ * dispatch nothing. withoutEvents() switches them off for a callback.
  *
  * Dates are read in the zone of the entity's Database. A JSON column maps to an array, so an empty JSON object, or one
  * whose keys are consecutive integers from 0, reads as a list, and an integer beyond PHP's range is refused.
@@ -73,11 +82,17 @@ final readonly class EntityManager
 
     private LoadedRelations $loaded;
 
-    /** @internal The container creates the entity manager with its database backend. */
+    private LifecycleEvents $events;
+
+    /**
+     * @internal The container creates the entity manager with its database backend, and with its event dispatcher
+     *           when it provides one
+     */
     public function __construct(
-        private BackendInterface $backend,
-        ReflectorInterface       $reflector,
-        ContainerInterface       $container,
+        private BackendInterface  $backend,
+        ReflectorInterface        $reflector,
+        ContainerInterface        $container,
+        ?EventDispatcherInterface $events = null,
     )
     {
         $this->metadata = new EntityMetadataRegistry($reflector, $container);
@@ -85,7 +100,8 @@ final readonly class EntityManager
         $this->maps = new IdentityMaps($this->snapshots);
         $this->loader = new EntityLoader($backend, $this->snapshots, $this->maps);
         $this->loaded = new LoadedRelations($backend, $this->metadata);
-        $this->writer = new EntityWriter($backend, $this->snapshots, $this->maps, $this->loaded);
+        $this->events = new LifecycleEvents($backend, $events);
+        $this->writer = new EntityWriter($backend, $this->snapshots, $this->maps, $this->loaded, $this->events);
         $this->relations = new RelationLoader($backend, $this->loader, $this->metadata);
     }
 
@@ -281,6 +297,26 @@ final readonly class EntityManager
     }
 
     /**
+     * Run the callback with the entity events of this entity manager switched off in the coroutine: the inserts,
+     * updates, and deletes that it runs dispatch no event, neither before their statement nor after their commit, also
+     * when their transaction commits after the callback. A write outside the callback whose transaction commits inside
+     * it still dispatches its event, and so does a coroutine that the callback starts, which has a context of its own.
+     * The switch is on again when the callback returns or throws, unless an enclosing call switched it off.
+     *
+     * @template R
+     *
+     * @param callable(): R $callback
+     *
+     * @return R The callback's result
+     *
+     * @throws Throwable When the callback fails, which passes unchanged
+     */
+    public function withoutEvents(callable $callback): mixed
+    {
+        return $this->events->withoutEvents($callback);
+    }
+
+    /**
      * Run SQL on the entity's database and turn each row into an entity. A row whose entity was already read or
      * written in the coroutine gives that entity unchanged. Columns that the class maps are set; properties whose
      * column the row lacks keep their default or stay uninitialized, and such an entity's update writes only the
@@ -416,10 +452,16 @@ final readonly class EntityManager
      * generated id is null or not initialized, MySQL generates it with AUTO_INCREMENT and the entity receives it. A
      * loaded BelongsTo that the inserted foreign key does not name becomes uninitialized.
      *
-     * @throws EntityMappingException When the class is not a valid entity, a property is not initialized, a readonly
-     *                                generated id is already set, or MySQL generated no AUTO_INCREMENT value for a
-     *                                generated id, after the row is inserted
-     * @throws Throwable              When acquiring the database or running the statement fails
+     * EntityInserting is dispatched before the insert checks the entity or sets its timestamps, and EntityInserted
+     * once the row is committed.
+     *
+     * @throws OperationVetoedException When a listener vetoed the insert, before any statement
+     * @throws EntityMappingException   When the class is not a valid entity, a property is not initialized, a readonly
+     *                                  generated id is already set, or MySQL generated no AUTO_INCREMENT value for a
+     *                                  generated id, after the row is inserted
+     * @throws Throwable                When a listener, acquiring the database, or running the statement fails; a
+     *                                  listener of EntityInserted outside a transaction fails as super-kernel/mysql's
+     *                                  TransactionCallbackException, after the row was written
      */
     public function insert(object $entity): void
     {
@@ -438,10 +480,18 @@ final readonly class EntityManager
      * the relation becomes uninitialized; when the key stays unchanged, such a relation is refused before any
      * statement.
      *
+     * Once the update found columns to write, EntityUpdating is dispatched with their properties, and what its
+     * listeners changed is written too; EntityUpdated follows once the row is committed. An update that writes
+     * nothing dispatches neither.
+     *
+     * @throws OperationVetoedException       When a listener vetoed the update, before any statement
      * @throws EntityMappingException         When the class is not a valid entity, the entity has no id, or a property
      *                                        that must be written is not initialized
      * @throws InvalidEntityArgumentException When a loaded BelongsTo holds what its unchanged foreign key does not name
-     * @throws Throwable                      When acquiring the database or running the statement fails
+     * @throws Throwable                      When a listener, acquiring the database, or running the statement fails; a
+     *                                        listener of EntityUpdated outside a transaction fails as
+     *                                        super-kernel/mysql's TransactionCallbackException, after the row was
+     *                                        written
      */
     public function update(object $entity): void
     {
@@ -453,12 +503,14 @@ final readonly class EntityManager
      * not initialized, and update every column when that id holds a value.
      *
      * The entity becomes the coroutine's entity of its row, and a loaded BelongsTo is kept true to its foreign key, as
-     * update() says.
+     * update() says. It dispatches the events of the insert or update that it runs.
      *
+     * @throws OperationVetoedException       When a listener vetoed the insert or update, before any statement
      * @throws EntityMappingException         When the class is not a valid entity, it was neither read nor written and
      *                                        its id is not generated, or a property is not initialized
      * @throws InvalidEntityArgumentException When a loaded BelongsTo holds what its unchanged foreign key does not name
-     * @throws Throwable                      When acquiring the database or running the statement fails
+     * @throws Throwable                      When a listener, acquiring the database, or running the statement
+     *                                        fails, as insert() and update() say
      */
     public function save(object $entity): void
     {
@@ -486,10 +538,14 @@ final readonly class EntityManager
     }
 
     /**
-     * Delete the entity's row, found by its id, and forget the entity.
+     * Delete the entity's row, found by its id, and forget the entity. EntityDeleting is dispatched before the
+     * statement, and EntityDeleted once the delete is committed.
      *
-     * @throws EntityMappingException When the class is not a valid entity or the entity has no id
-     * @throws Throwable              When acquiring the database or running the statement fails
+     * @throws OperationVetoedException When a listener vetoed the delete, before any statement
+     * @throws EntityMappingException   When the class is not a valid entity or the entity has no id
+     * @throws Throwable                When a listener, acquiring the database, or running the statement fails; a
+     *                                  listener of EntityDeleted outside a transaction fails as super-kernel/mysql's
+     *                                  TransactionCallbackException, after the row was deleted
      */
     public function delete(object $entity): void
     {
