@@ -42,6 +42,11 @@ final readonly class MysqlBackend implements BackendInterface
         $this->mysql->get($connection)->afterRollBack($callback);
     }
 
+    public function afterCommit(?string $connection, callable $callback): void
+    {
+        $this->mysql->get($connection)->afterCommit($callback);
+    }
+
     public function transaction(?string $connection, callable $callback): mixed
     {
         return $this->mysql->get($connection)->transaction(static fn(): mixed => $callback());

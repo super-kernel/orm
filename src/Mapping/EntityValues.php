@@ -124,6 +124,25 @@ final class EntityValues
     }
 
     /**
+     * @param array<string, mixed> $values Column values keyed by column name
+     *
+     * @return list<string> The names of the properties whose columns the values hold, in the order the entity declares
+     *                      them
+     */
+    public static function properties(EntityMetadata $metadata, array $values): array
+    {
+        $properties = [];
+
+        foreach ($metadata->columns as $column) {
+            if (array_key_exists($column->column, $values)) {
+                $properties[] = $column->property->getName();
+            }
+        }
+
+        return $properties;
+    }
+
+    /**
      * The entity is an instance of the class that the metadata describes, so reading its id cannot fail.
      *
      * @return mixed The entity's id, or null when the id property is null or not initialized
